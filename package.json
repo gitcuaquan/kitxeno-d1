@@ -1,0 +1,22 @@
+{
+  "name": "kitxeno",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "build": "nuxt build",
+    "dev": "nuxt dev",
+    "generate": "nuxt generate",
+    "preview": "nuxt preview",
+    "deploy": "wrangler deploy",
+    "postinstall": "nuxt prepare"
+  },
+  "dependencies": {
+    "nuxt": "^4.7.1",
+    "vue": "^3.5.46",
+    "vue-router": "^5.5.3"
+  },
+  "devDependencies": {
+    "wrangler": "^4.169.1",
+    "@cloudflare/workers-types": "^4.20250709.0"
+  }
+}
