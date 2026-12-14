@@ -60,6 +60,17 @@ export interface PublishAttemptResult {
   status: 'published' | 'failed' | 'skipped'
   pinterestPinId: string | null
   errorMessage: string | null
+  permissionError?: boolean
+}
+
+/**
+ * Returns true when a Pinterest API error indicates missing OAuth scopes (e.g. Missing: ['boards:write']).
+ */
+export function isPinterestPermissionError(message: string | null | undefined): boolean {
+  if (!message) {
+    return false
+  }
+  return /boards:write|sufficient permissions|correct set of scopes|missing:\s*\[/i.test(message)
 }
 
 export interface CreatePinInput {
@@ -249,6 +260,7 @@ export async function publishPinToTargetsWithDb(
     let status: 'published' | 'failed' = 'failed'
     let pinterestPinId: string | null = null
     let errorMessage: string | null = null
+    let permissionError = false
     let publishedAt: number | null = null
 
     try {
@@ -287,7 +299,11 @@ export async function publishPinToTargetsWithDb(
       publishedAt = now
     } catch (err: unknown) {
       const fetchErr = err as { data?: { message?: string }; statusMessage?: string; message?: string }
-      errorMessage = fetchErr?.data?.message || fetchErr?.statusMessage || fetchErr?.message || 'Pinterest API error'
+      const rawError = fetchErr?.data?.message || fetchErr?.statusMessage || fetchErr?.message || 'Pinterest API error'
+      permissionError = isPinterestPermissionError(rawError)
+      errorMessage = permissionError
+        ? `${rawError} — Reconnect your Pinterest account on Dashboard > Accounts to grant boards:write.`
+        : rawError
     }
 
     await db
@@ -356,6 +372,7 @@ export async function publishPinToTargetsWithDb(
       status,
       pinterestPinId,
       errorMessage,
+      ...(permissionError ? { permissionError: true } : {}),
     })
   }
 
@@ -584,5 +601,119 @@ export async function publishExistingPin(
     ok: true,
     pinId: pin.id,
     results,
+  }
+}
+
+/**
+ * Retries failed pin publications (up to a bounded batch) and updates feed_seen_items on success.
+ */
+export async function retryFailedPinsWithDb(
+  db: D1Database,
+  creds: { appId: string; appSecret: string },
+  userId: string,
+  options: { pinId?: string; limit?: number } = {},
+) {
+  const maxBatch = Math.min(Math.max(Math.round(options.limit ?? 10), 1), 15)
+  const pinFilter = options.pinId?.trim() || null
+
+  const failedRows = pinFilter
+    ? await db
+        .prepare(
+          `SELECT pp.pin_id, pp.pinterest_account_id, pp.board_id, pp.board_name
+           FROM pin_publications pp
+           WHERE pp.user_id = ? AND pp.pin_id = ? AND pp.status = 'failed'
+             AND pp.pinterest_account_id IS NOT NULL
+           ORDER BY pp.created_at DESC
+           LIMIT ?`,
+        )
+        .bind(userId, pinFilter, maxBatch)
+        .all<{
+          pin_id: string
+          pinterest_account_id: string
+          board_id: string
+          board_name: string | null
+        }>()
+    : await db
+        .prepare(
+          `SELECT pp.pin_id, pp.pinterest_account_id, pp.board_id, pp.board_name
+           FROM pin_publications pp
+           WHERE pp.user_id = ? AND pp.status = 'failed'
+             AND pp.pinterest_account_id IS NOT NULL
+           ORDER BY pp.created_at DESC
+           LIMIT ?`,
+        )
+        .bind(userId, maxBatch)
+        .all<{
+          pin_id: string
+          pinterest_account_id: string
+          board_id: string
+          board_name: string | null
+        }>()
+
+  const targetsByPin = new Map<string, PublishTargetInput[]>()
+  for (const row of failedRows.results ?? []) {
+    const list = targetsByPin.get(row.pin_id) ?? []
+    if (!list.some(t => t.accountId === row.pinterest_account_id && t.boardId === row.board_id)) {
+      list.push({
+        accountId: row.pinterest_account_id,
+        boardId: row.board_id,
+        boardName: row.board_name ?? undefined,
+      })
+    }
+    targetsByPin.set(row.pin_id, list)
+  }
+
+  let publishedCount = 0
+  let failedCount = 0
+  let permissionWarning: string | null = null
+  const items: Array<{ pinId: string; title: string; results: PublishAttemptResult[] }> = []
+
+  for (const [pinId, targets] of targetsByPin.entries()) {
+    const pin = await db
+      .prepare('SELECT * FROM pin_drafts WHERE id = ? AND user_id = ? LIMIT 1')
+      .bind(pinId, userId)
+      .first<PinDraftRow>()
+
+    if (!pin) {
+      continue
+    }
+
+    const results = await publishPinToTargetsWithDb(db, creds, userId, pin, targets)
+    items.push({ pinId, title: pin.title, results })
+
+    const okHere = results.filter(r => r.status === 'published').length
+    const failHere = results.filter(r => r.status === 'failed').length
+    publishedCount += okHere
+    failedCount += failHere
+
+    if (okHere > 0) {
+      await db
+        .prepare(
+          `UPDATE feed_seen_items
+           SET status = 'published'
+           WHERE pin_id = ? AND user_id = ? AND status = 'failed'`,
+        )
+        .bind(pin.id, userId)
+        .run()
+    }
+
+    const permFail = results.find(r => r.permissionError || isPinterestPermissionError(r.errorMessage))
+    if (permFail) {
+      permissionWarning = permFail.errorMessage || 'Missing Pinterest boards:write scope. Please reconnect Pinterest.'
+      break
+    }
+
+    if (results.some(r => r.errorMessage?.toLowerCase().includes('rate') || r.errorMessage?.includes('429'))) {
+      break
+    }
+  }
+
+  return {
+    ok: failedCount === 0 && !permissionWarning,
+    retriedPins: items.length,
+    publishedCount,
+    failedCount,
+    permissionWarning,
+    items,
   }
 }

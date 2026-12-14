@@ -39,6 +39,17 @@ const loadedKind = ref<'boards' | 'catalogs' | null>(null)
 // === Computed ====================================
 const accounts = computed(() => session.value?.accounts ?? [])
 
+function hasScope(scopeStr: string | null | undefined, required: string): boolean {
+  if (!scopeStr) {
+    return false
+  }
+  return scopeStr.split(/[,\s]+/).includes(required)
+}
+
+const accountsMissingBoardsWrite = computed(() =>
+  accounts.value.filter(acc => acc.scope && !hasScope(acc.scope, 'boards:write')),
+)
+
 const oauthError = computed(() => {
   const code = typeof route.query.error === 'string' ? route.query.error : ''
   const messages: Record<string, string> = {
@@ -153,6 +164,18 @@ async function disconnectAccount(account: WorkspaceAccount) {
 
     <div v-if="notice" class="alert alert-success">{{ notice }}</div>
     <div v-if="errorMessage || oauthError" class="alert alert-error">{{ errorMessage || oauthError }}</div>
+    <div v-if="accountsMissingBoardsWrite.length > 0" class="alert alert-error scope-alert">
+      <div>
+        <strong>Cảnh báo quyền Pinterest (Missing: <code>boards:write</code>):</strong>
+        Tài khoản
+        <strong>{{ accountsMissingBoardsWrite.map(a => `@${a.username}`).join(', ') }}</strong>
+        chưa được cấp quyền <code>boards:write</code> nên Pinterest sẽ từ chối khi đăng Pin lên Board.
+        Hãy bấm kết nối lại để cấp lại token đủ quyền.
+      </div>
+      <a href="/api/pinterest/login" class="btn btn-primary btn-sm">
+        Reconnect Pinterest
+      </a>
+    </div>
 
     <div v-if="accounts.length === 0" class="card empty-card">
       No Pinterest accounts connected yet. Click <strong>+ Connect Pinterest Account</strong> to link one.
@@ -179,6 +202,9 @@ async function disconnectAccount(account: WorkspaceAccount) {
           <code v-for="s in (acc.scope || '').split(/[,\s]+/).filter(Boolean)" :key="s" class="scope-pill">
             {{ s }}
           </code>
+          <span v-if="acc.scope && !hasScope(acc.scope, 'boards:write')" class="scope-pill scope-missing">
+            Missing: boards:write
+          </span>
         </div>
 
         <div class="card-actions">
@@ -285,6 +311,21 @@ async function disconnectAccount(account: WorkspaceAccount) {
   background: var(--danger-soft);
   color: var(--danger);
   border: 1px solid #fecaca;
+}
+
+.scope-alert {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.scope-missing {
+  background: var(--danger-soft);
+  color: var(--danger);
+  border-color: #fecaca;
+  font-weight: 600;
 }
 
 .empty-card,

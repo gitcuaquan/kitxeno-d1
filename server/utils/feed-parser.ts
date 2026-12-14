@@ -77,6 +77,52 @@ function stripHtml(input: string, maxLen: number): string {
   return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned
 }
 
+function escapeRegExp(input: string): string {
+  return input.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function formatTitleWithVariants(
+  rawTitle: string,
+  variants: Array<string | null | undefined>,
+  maxLen = 100,
+): string {
+  const baseTitle = stripHtml(rawTitle, 500)
+  if (!baseTitle) {
+    return ''
+  }
+  if (baseTitle.length >= maxLen) {
+    return baseTitle.length > maxLen ? `${baseTitle.slice(0, maxLen - 1)}…` : baseTitle
+  }
+
+  const seenLower = new Set<string>()
+  const uniqueVariants: string[] = []
+  for (const variant of variants) {
+    const cleaned = variant ? stripHtml(variant, 40) : ''
+    if (!cleaned) {
+      continue
+    }
+    const lower = cleaned.toLowerCase()
+    if (seenLower.has(lower)) {
+      continue
+    }
+    const presentRx = new RegExp(`(?:^|[\\s\\-–—,/|(])${escapeRegExp(cleaned)}(?:$|[\\s\\-–—,/|)])`, 'i')
+    if (presentRx.test(baseTitle)) {
+      continue
+    }
+    seenLower.add(lower)
+    uniqueVariants.push(cleaned)
+  }
+
+  for (let count = uniqueVariants.length; count >= 1; count--) {
+    const candidate = `${baseTitle} - ${uniqueVariants.slice(0, count).join(' / ')}`
+    if (candidate.length <= maxLen) {
+      return candidate
+    }
+  }
+
+  return baseTitle
+}
+
 function extractTag(block: string, tagName: string): string {
   const escaped = tagName.replace(':', '\\:')
   const rx = new RegExp(`<${escaped}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${escaped}>`, 'i')
@@ -186,6 +232,10 @@ function parseJsonFeed(text: string): ParsedFeed {
       price?: string | number
       currency?: string
       availability?: string
+      brand?: string
+      color?: string
+      size?: string
+      variant?: string
       attachments?: Array<{ url?: string; mime_type?: string }>
     }>
   }
@@ -194,7 +244,10 @@ function parseJsonFeed(text: string): ParsedFeed {
   for (const item of data.items ?? []) {
     const link = item.url || item.external_url || null
     const rawTitle = item.title || item.summary || item.content_text || ''
-    const title = stripHtml(rawTitle, 100)
+    const brand = item.brand ? stripHtml(item.brand, 100) || null : null
+    const color = item.color ? stripHtml(item.color, 64) || null : null
+    const size = item.size ? stripHtml(item.size, 32) || null : null
+    const title = formatTitleWithVariants(rawTitle, [color, size, item.variant], 100)
     if (!title) {
       continue
     }
@@ -224,9 +277,9 @@ function parseJsonFeed(text: string): ParsedFeed {
       imageUrl,
       price,
       availability,
-      brand: null,
-      color: null,
-      size: null,
+      brand,
+      color,
+      size,
     })
   }
 
@@ -258,7 +311,11 @@ export function parseXmlHeader(headerXml: string, sampleBody = ''): {
  * Parses a single RSS `<item>`, Google Shopping `<item>` (`g:*` tags), or Atom `<entry>` XML block.
  */
 export function parseXmlItemBlock(block: string, isAtom: boolean): ParsedFeedItem | null {
-  const title = stripHtml(extractTag(block, 'title') || extractTag(block, 'g:title'), 100)
+  const rawTitle = extractTag(block, 'title') || extractTag(block, 'g:title')
+  const brand = stripHtml(extractTag(block, 'g:brand') || extractTag(block, 'brand'), 100) || null
+  const color = stripHtml(extractTag(block, 'g:color') || extractTag(block, 'color'), 64) || null
+  const size = stripHtml(extractTag(block, 'g:size') || extractTag(block, 'size'), 32) || null
+  const title = formatTitleWithVariants(rawTitle, [color, size], 100)
   if (!title) {
     return null
   }
@@ -288,9 +345,6 @@ export function parseXmlItemBlock(block: string, isAtom: boolean): ParsedFeedIte
   const imageUrl = extractFirstImageUrl(block)
   const rawPrice = extractTag(block, 'g:price') || extractTag(block, 'price') || extractTag(block, 'g:sale_price')
   const rawAvailability = extractTag(block, 'g:availability') || extractTag(block, 'availability')
-  const brand = stripHtml(extractTag(block, 'g:brand') || extractTag(block, 'brand'), 100) || null
-  const color = stripHtml(extractTag(block, 'g:color') || extractTag(block, 'color'), 64) || null
-  const size = stripHtml(extractTag(block, 'g:size') || extractTag(block, 'size'), 32) || null
 
   return {
     guid,

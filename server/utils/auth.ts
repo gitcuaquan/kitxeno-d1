@@ -5,6 +5,7 @@ export const OAUTH_STATE_COOKIE_NAME = 'kitxeno_oauth_state'
 export const PINTEREST_OAUTH_SCOPES = [
   'user_accounts:read',
   'boards:read',
+  'boards:write',
   'pins:read',
   'pins:write',
   'catalogs:read',

@@ -4,6 +4,7 @@ interface PinterestAccount {
   id: string
   pinterestUserId: string
   username: string
+  scope?: string | null
 }
 
 interface PinterestBoard {
@@ -67,8 +68,27 @@ const extraBoardId = ref('')
 const extraBoards = ref<PinterestBoard[]>([])
 const loadingBoards = ref(false)
 const busyPinId = ref<string | null>(null)
+const retryingAll = ref(false)
 
 // === Computed ====================================
+const failedPins = computed(() =>
+  props.pins.filter(p => p.publications.some(pub => pub.status === 'failed')),
+)
+
+const hasPermissionError = computed(() =>
+  props.pins.some(p =>
+    p.publications.some(
+      pub =>
+        pub.status === 'failed'
+        && /boards:write|sufficient permissions|correct set of scopes/i.test(pub.errorMessage || ''),
+    ),
+  ),
+)
+
+const accountsMissingBoardsWrite = computed(() =>
+  props.accounts.filter(acc => acc.scope && !acc.scope.split(/[,\s]+/).includes('boards:write')),
+)
+
 const filteredPins = computed(() =>
   props.pins.filter((pin) => {
     const locked = pin.lockedAccounts ?? []
@@ -200,6 +220,63 @@ async function publishToAnotherAccount(pin: TrackedPin) {
   }
 }
 
+async function retryPin(pin: TrackedPin) {
+  busyPinId.value = pin.id
+  try {
+    const res = await $fetch<{
+      publishedCount: number
+      failedCount: number
+      permissionWarning: string | null
+    }>('/api/pins/retry-failed', {
+      method: 'POST',
+      body: { pinId: pin.id, limit: 5 },
+    })
+    emit('refresh')
+    if (res.permissionWarning) {
+      emit('error', res.permissionWarning)
+    } else if (res.publishedCount > 0 && res.failedCount === 0) {
+      emit('notify', `Retried "${pin.title}": published successfully.`)
+    } else if (res.publishedCount > 0) {
+      emit('notify', `Retried "${pin.title}": ${res.publishedCount} published, ${res.failedCount} still failed.`)
+    } else {
+      emit('error', `Retry failed for "${pin.title}". Check error details below.`)
+    }
+  } catch {
+    emit('error', `Could not retry "${pin.title}".`)
+  } finally {
+    busyPinId.value = null
+  }
+}
+
+async function retryAllFailed() {
+  retryingAll.value = true
+  try {
+    const res = await $fetch<{
+      retriedPins: number
+      publishedCount: number
+      failedCount: number
+      permissionWarning: string | null
+    }>('/api/pins/retry-failed', {
+      method: 'POST',
+      body: { limit: 10 },
+    })
+    emit('refresh')
+    if (res.permissionWarning) {
+      emit('error', res.permissionWarning)
+    } else if (res.retriedPins === 0) {
+      emit('notify', 'No failed pins to retry.')
+    } else if (res.failedCount === 0) {
+      emit('notify', `Retried ${res.retriedPins} pin(s): ${res.publishedCount} published.`)
+    } else {
+      emit('error', `Retried ${res.retriedPins} pin(s): ${res.publishedCount} published, ${res.failedCount} failed.`)
+    }
+  } catch {
+    emit('error', 'Failed to retry failed pins.')
+  } finally {
+    retryingAll.value = false
+  }
+}
+
 async function deletePin(pin: TrackedPin) {
   busyPinId.value = pin.id
   try {
@@ -225,6 +302,16 @@ async function deletePin(pin: TrackedPin) {
       </div>
 
       <div class="filters">
+        <button
+          v-if="failedPins.length > 0"
+          type="button"
+          class="btn btn-primary btn-sm"
+          :disabled="retryingAll || busyPinId !== null"
+          @click="retryAllFailed"
+        >
+          {{ retryingAll ? 'Retrying...' : `↻ Retry Failed (${failedPins.length})` }}
+        </button>
+
         <select v-model="filterAccount" class="filter-select" aria-label="Filter by account">
           <option value="all">
             All accounts
@@ -249,6 +336,15 @@ async function deletePin(pin: TrackedPin) {
           </option>
         </select>
       </div>
+    </div>
+
+    <div v-if="hasPermissionError || accountsMissingBoardsWrite.length > 0" class="scope-warn">
+      <div>
+        <strong>Cảnh báo lỗi quyền Pinterest (<code>Missing: ['boards:write']</code>):</strong>
+        Token hiện tại chưa có quyền <code>boards:write</code> để tạo Pin vào Board. Hãy bấm
+        <strong>Reconnect Pinterest</strong> để cấp lại quyền, sau đó bấm <strong>Retry Failed</strong> để đẩy lại các Pin bị lỗi.
+      </div>
+      <a href="/api/pinterest/login" class="btn btn-primary btn-sm">Reconnect Pinterest</a>
     </div>
 
     <div v-if="filteredPins.length === 0" class="empty-box">
@@ -332,6 +428,16 @@ async function deletePin(pin: TrackedPin) {
 
               <td>
                 <div class="pin-actions">
+                  <button
+                    v-if="pin.publications.some(p => p.status === 'failed')"
+                    type="button"
+                    class="btn btn-primary btn-sm"
+                    :disabled="busyPinId === pin.id || retryingAll"
+                    @click="retryPin(pin)"
+                  >
+                    {{ busyPinId === pin.id ? 'Retrying...' : '↻ Retry' }}
+                  </button>
+
                   <button
                     v-if="getAvailableAccounts(pin).length > 0"
                     type="button"
@@ -521,6 +627,21 @@ async function deletePin(pin: TrackedPin) {
   background: var(--danger-soft);
   color: var(--danger);
   border-color: #fecaca;
+}
+
+.scope-warn {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  margin-bottom: 16px;
+  border-radius: 10px;
+  background: var(--danger-soft);
+  color: var(--danger);
+  border: 1px solid #fecaca;
+  font-size: 0.88rem;
 }
 
 .expand-row td {

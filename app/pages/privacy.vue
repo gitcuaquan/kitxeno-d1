@@ -44,7 +44,7 @@ useSeoMeta({
             username, account type, business name (if applicable), and profile avatar URL.
           </li>
           <li>
-            <strong>Boards, Pins &amp; Catalogs (<code>boards:read</code>, <code>pins:read</code>, <code>pins:write</code>, <code>catalogs:read</code>, <code>catalogs:write</code>):</strong> Board
+            <strong>Boards, Pins &amp; Catalogs (<code>boards:read</code>, <code>boards:write</code>, <code>pins:read</code>, <code>pins:write</code>, <code>catalogs:read</code>, <code>catalogs:write</code>):</strong> Board
             titles, pin metadata, and publishing pins or product catalog batches to the specific boards,
             catalogs, and connected accounts you explicitly choose inside your Kitxeno workspace
             (including items from RSS/Atom/JSON feeds you authorize).

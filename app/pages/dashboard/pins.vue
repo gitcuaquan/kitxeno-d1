@@ -32,9 +32,10 @@ function handleNotify(msg: string) {
   notice.value = msg
 }
 
-function handleError(msg: string) {
+async function handleError(msg: string) {
   notice.value = ''
   errorMessage.value = msg
+  await refreshPins()
 }
 </script>
 

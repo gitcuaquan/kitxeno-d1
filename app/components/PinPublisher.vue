@@ -9,6 +9,7 @@ interface PinterestAccount {
   username: string
   businessName: string | null
   accountType: string | null
+  scope?: string | null
 }
 
 interface PinterestBoard {
@@ -29,6 +30,7 @@ interface PublishResultItem {
   accountUsername: string
   status: 'published' | 'failed' | 'skipped'
   errorMessage: string | null
+  permissionError?: boolean
 }
 
 // === Props & emits =================================
@@ -52,6 +54,10 @@ const submitting = ref(false)
 const targets = reactive<Record<string, TargetState>>({})
 
 // === Computed ====================================
+const accountsMissingBoardsWrite = computed(() =>
+  props.accounts.filter(acc => acc.scope && !acc.scope.split(/[,\s]+/).includes('boards:write')),
+)
+
 const selectedTargets = computed(() =>
   props.accounts
     .map((acc) => {
@@ -228,6 +234,18 @@ async function submitPin(publishNow: boolean) {
 
     const okCount = res.results.filter(r => r.status === 'published').length
     const failCount = res.results.filter(r => r.status === 'failed').length
+    const permFail = res.results.find(
+      r => r.status === 'failed' && (r.permissionError || /boards:write|sufficient permissions/i.test(r.errorMessage || '')),
+    )
+    if (permFail) {
+      emit('error', permFail.errorMessage || "Missing Pinterest scope 'boards:write'. Reconnect Pinterest on Accounts.")
+      return
+    }
+    if (okCount === 0 && failCount > 0) {
+      const firstErr = res.results.find(r => r.status === 'failed')?.errorMessage
+      emit('error', firstErr || 'Failed to publish pin (see tracking log below).')
+      return
+    }
     resetForm()
     if (failCount > 0) {
       emit('published', `Published to ${okCount} account(s); ${failCount} failed (see tracking log below).`)
@@ -250,6 +268,14 @@ async function submitPin(publishNow: boolean) {
         <h2>Create &amp; Publish Pin</h2>
         <p class="muted">Publish one pin to one or multiple connected Pinterest accounts at once.</p>
       </div>
+    </div>
+
+    <div v-if="accountsMissingBoardsWrite.length > 0" class="scope-warn">
+      <div>
+        <strong>Cảnh báo thiếu quyền <code>boards:write</code>:</strong>
+        Tài khoản {{ accountsMissingBoardsWrite.map(a => `@${a.username}`).join(', ') }} cần kết nối lại Pinterest để cấp quyền đăng Pin lên Board.
+      </div>
+      <a href="/api/pinterest/login" class="btn btn-primary btn-sm">Reconnect Pinterest</a>
     </div>
 
     <form class="pub-grid" @submit.prevent="submitPin(true)">
@@ -496,6 +522,21 @@ async function submitPin(publishNow: boolean) {
 .err-text {
   color: var(--danger);
   font-size: 0.82rem;
+}
+
+.scope-warn {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  margin-bottom: 14px;
+  border-radius: 10px;
+  background: var(--danger-soft);
+  color: var(--danger);
+  border: 1px solid #fecaca;
+  font-size: 0.88rem;
 }
 
 .submit-row {

@@ -7,6 +7,7 @@ interface PinterestAccount {
   id: string
   pinterestUserId: string
   username: string
+  scope?: string | null
 }
 
 interface PinterestBoard {
@@ -106,6 +107,10 @@ const selectedProductKeys = ref<string[]>([])
 // === Computed ====================================
 const needsBoardSelection = computed(() =>
   feedMode.value === 'pins' || (feedMode.value === 'catalog' && alsoPublishPin.value),
+)
+
+const accountsMissingBoardsWrite = computed(() =>
+  props.accounts.filter(acc => acc.scope && !acc.scope.split(/[,\s]+/).includes('boards:write')),
 )
 
 const selectedTargets = computed(() =>
@@ -303,7 +308,7 @@ async function handleDirectPublish() {
   try {
     if (feedMode.value === 'pins') {
       const res = await $fetch<{
-        items: Array<{ results: Array<{ status: string }> }>
+        items: Array<{ results: Array<{ status: string; errorMessage: string | null; permissionError?: boolean }> }>
       }>('/api/feeds/publish', {
         method: 'POST',
         body: {
@@ -319,10 +324,20 @@ async function handleDirectPublish() {
       })
       const pubs = res.items.flatMap(i => i.results)
       const okPins = pubs.filter(r => r.status === 'published').length
+      const failPins = pubs.filter(r => r.status === 'failed').length
       const skippedPins = pubs.filter(r => r.status === 'skipped').length
+      const permFail = pubs.find(
+        r => r.status === 'failed' && (r.permissionError || /boards:write|sufficient permissions/i.test(r.errorMessage || '')),
+      )
       await handleLoadFeedPreview()
       emit('refresh')
-      emit('scanned', `Published ${okPins} Pin(s) to selected board(s); ${skippedPins} locked/skipped.`)
+      if (permFail) {
+        emit('error', permFail.errorMessage || "Missing Pinterest scope 'boards:write'. Reconnect Pinterest on Accounts.")
+      } else if (okPins === 0 && failPins > 0) {
+        emit('error', pubs.find(r => r.status === 'failed')?.errorMessage || `Failed to publish ${failPins} Pin(s).`)
+      } else {
+        emit('scanned', `Published ${okPins} Pin(s) to selected board(s); ${skippedPins} locked/skipped; ${failPins} failed.`)
+      }
       return
     }
 
@@ -544,6 +559,14 @@ async function handleDeleteFeed(feed: FeedSourceSummary) {
         <strong>Feed &amp; Pinterest Policy Compliance:</strong>
         Minimum 15-minute poll interval · <code>ETag</code>/<code>Last-Modified</code> caching (304) ·
         <code>Retry-After</code> &amp; <code>&lt;ttl&gt;</code> backoff · Cap 1–5 Pins per scan · Locked items 🔒 cannot be re-published.
+      </div>
+
+      <div v-if="needsBoardSelection && accountsMissingBoardsWrite.length > 0" class="scope-warn">
+        <div>
+          <strong>Cảnh báo thiếu quyền <code>boards:write</code>:</strong>
+          Tài khoản {{ accountsMissingBoardsWrite.map(a => `@${a.username}`).join(', ') }} chưa có quyền <code>boards:write</code> để đăng Pin lên Board.
+        </div>
+        <a href="/api/pinterest/login" class="btn btn-primary btn-sm">Reconnect Pinterest</a>
       </div>
 
       <form class="feed-form" @submit.prevent="handleCreateFeed">
@@ -808,7 +831,16 @@ async function handleDeleteFeed(feed: FeedSourceSummary) {
               Every {{ feed.pollIntervalMinutes }}m · Max {{ feed.maxItemsPerRun }}/scan ·
               {{ feed.publishedCount }} published · Next: {{ formatTime(feed.nextRunAt) }}
             </div>
-            <div v-if="feed.lastError" class="err-text">{{ feed.lastError }}</div>
+            <div v-if="feed.lastError" class="err-text">
+              {{ feed.lastError }}
+              <a
+                v-if="/boards:write|sufficient permissions/i.test(feed.lastError)"
+                href="/api/pinterest/login"
+                class="reconnect-inline"
+              >
+                Reconnect Pinterest
+              </a>
+            </div>
           </div>
 
           <div class="feed-actions">
@@ -1211,6 +1243,27 @@ async function handleDeleteFeed(feed: FeedSourceSummary) {
 .err-text {
   color: var(--danger);
   font-size: 0.83rem;
+}
+
+.scope-warn {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--danger-soft);
+  color: var(--danger);
+  border: 1px solid #fecaca;
+  font-size: 0.88rem;
+}
+
+.reconnect-inline {
+  margin-left: 6px;
+  font-weight: 700;
+  text-decoration: underline;
+  color: var(--danger);
 }
 
 @media (max-width: 900px) {

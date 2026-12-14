@@ -18,8 +18,8 @@ const scopes = [
     purpose: 'Verify your identity and display your connected Pinterest username and profile.',
   },
   {
-    name: 'boards:read',
-    purpose: 'List the boards you choose to organize inside your Kitxeno workspace.',
+    name: 'boards:read / boards:write',
+    purpose: 'List and publish pins onto the boards you choose inside your Kitxeno workspace.',
   },
   {
     name: 'pins:read',
