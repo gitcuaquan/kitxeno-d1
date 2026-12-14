@@ -55,6 +55,7 @@ export interface FeedSourceSummary {
   feedUrl: string
   pollIntervalMinutes: number
   maxItemsPerRun: number
+  syncMode?: string
   targets: Array<{ accountId: string; boardId: string; boardName?: string }>
   enabled: boolean
   hasConditionalCache: boolean
@@ -80,6 +81,7 @@ const emit = defineEmits<{
 }>()
 
 // === State =======================================
+const feedMode = ref<'pins' | 'catalog'>('pins')
 const name = ref('')
 const feedUrl = ref('')
 const pollIntervalMinutes = ref('60')
@@ -87,8 +89,7 @@ const maxItemsPerRun = ref('2')
 const country = ref('US')
 const language = ref('EN')
 const defaultPrice = ref('29.99 USD')
-const pushToCatalog = ref(true)
-const pushAsPin = ref(true)
+const alsoPublishPin = ref(true)
 const creating = ref(false)
 const previewing = ref(false)
 const publishingDirect = ref(false)
@@ -99,6 +100,10 @@ const previewItems = ref<PreviewFeedItem[]>([])
 const selectedProductKeys = ref<string[]>([])
 
 // === Computed ====================================
+const needsBoardSelection = computed(() =>
+  feedMode.value === 'pins' || (feedMode.value === 'catalog' && alsoPublishPin.value),
+)
+
 const selectedTargets = computed(() =>
   props.accounts
     .map((acc) => {
@@ -106,7 +111,7 @@ const selectedTargets = computed(() =>
       if (!state?.selected) {
         return null
       }
-      if (pushAsPin.value && !state.boardId) {
+      if (needsBoardSelection.value && !state.boardId) {
         return null
       }
       const board = state.boards.find(b => b.id === state.boardId)
@@ -168,6 +173,30 @@ function formatTime(ts: number | null): string {
   })
 }
 
+function formatSyncMode(mode?: string): string {
+  if (mode === 'catalog') {
+    return 'Catalog Only'
+  }
+  if (mode === 'catalog_and_pins') {
+    return 'Catalog + Pins'
+  }
+  return 'Pins Only'
+}
+
+function isItemLockedForSelectedPins(item: PreviewFeedItem): boolean {
+  if (!item.imageUrl) {
+    return true
+  }
+  if (feedMode.value === 'catalog') {
+    return false
+  }
+  if (selectedTargets.value.length === 0) {
+    return false
+  }
+  const lockedIds = new Set(item.lockedAccounts.map(l => l.pinterestUserId))
+  return selectedTargets.value.every(t => lockedIds.has(t.pinterestUserId))
+}
+
 async function ensureAccountOptionsLoaded(accountId: string) {
   const state = targets[accountId]
   if (!state || state.loadingOptions || (state.boards.length > 0 && state.catalogs.length > 0)) {
@@ -213,8 +242,9 @@ async function toggleAccount(accountId: string, checked: boolean) {
 
 function togglePreviewItem(productKey: string, checked: boolean) {
   if (checked) {
-    if (selectedProductKeys.value.length >= 10) {
-      emit('error', 'Maximum 10 products per sync batch.')
+    const limit = feedMode.value === 'pins' ? 5 : 10
+    if (selectedProductKeys.value.length >= limit) {
+      emit('error', `Maximum ${limit} items per batch in this mode.`)
       return
     }
     if (!selectedProductKeys.value.includes(productKey)) {
@@ -227,7 +257,7 @@ function togglePreviewItem(productKey: string, checked: boolean) {
 
 async function handleLoadFeedPreview() {
   if (!feedUrl.value.trim()) {
-    emit('error', 'Enter a feed URL before loading products.')
+    emit('error', 'Enter a feed URL before loading items.')
     return
   }
 
@@ -246,7 +276,7 @@ async function handleLoadFeedPreview() {
     if (!name.value && res.feedTitle) {
       name.value = res.feedTitle.slice(0, 80)
     }
-    emit('scanned', `Loaded ${previewItems.value.length} product(s) from feed.`)
+    emit('scanned', `Loaded ${previewItems.value.length} item(s) from feed.`)
   } catch (err: unknown) {
     const msg = (err as { data?: { statusMessage?: string } })?.data?.statusMessage
     emit('error', msg || 'Could not fetch or parse this feed URL.')
@@ -255,24 +285,44 @@ async function handleLoadFeedPreview() {
   }
 }
 
-async function handlePushCatalogAndPins() {
-  if (!pushToCatalog.value && !pushAsPin.value) {
-    emit('error', 'Select at least one destination: Catalog or Pin Board.')
-    return
-  }
+async function handleDirectPublish() {
   if (selectedTargets.value.length === 0) {
-    emit('error', 'Select at least one Pinterest account (and board if publishing Pins).')
+    emit('error', 'Select at least one Pinterest account (and target board).')
     return
   }
   if (publishablePreviewCount.value === 0) {
-    emit('error', 'Select at least one feed product with an image from the preview table.')
+    emit('error', 'Select at least one feed item with an image from the preview table.')
     return
   }
 
   publishingDirect.value = true
   try {
+    if (feedMode.value === 'pins') {
+      const res = await $fetch<{
+        items: Array<{ results: Array<{ status: string }> }>
+      }>('/api/feeds/publish', {
+        method: 'POST',
+        body: {
+          feedUrl: feedUrl.value,
+          targets: selectedTargets.value.map(t => ({
+            accountId: t.accountId,
+            boardId: t.boardId,
+            boardName: t.boardName,
+          })),
+          productKeys: selectedProductKeys.value,
+          maxItems: 5,
+        },
+      })
+      const pubs = res.items.flatMap(i => i.results)
+      const okPins = pubs.filter(r => r.status === 'published').length
+      const skippedPins = pubs.filter(r => r.status === 'skipped').length
+      await handleLoadFeedPreview()
+      emit('refresh')
+      emit('scanned', `Published ${okPins} Pin(s) to selected board(s); ${skippedPins} locked/skipped.`)
+      return
+    }
+
     const res = await $fetch<{
-      itemCount: number
       catalogResults: Array<{
         accountUsername: string
         ok: boolean
@@ -296,47 +346,48 @@ async function handlePushCatalogAndPins() {
         country: country.value,
         language: language.value,
         defaultPrice: defaultPrice.value,
-        publishToCatalog: pushToCatalog.value,
-        publishAsPin: pushAsPin.value,
+        publishToCatalog: true,
+        publishAsPin: alsoPublishPin.value,
         maxItems: 10,
       },
     })
 
     const summaryParts: string[] = []
-    if (pushToCatalog.value) {
-      const okBatches = res.catalogResults.filter(b => b.ok)
-      const failBatches = res.catalogResults.filter(b => !b.ok)
-      if (okBatches.length > 0) {
-        summaryParts.push(`Catalog batch OK (${okBatches.map(b => b.batchId || b.accountUsername).join(', ')})`)
-      }
-      if (failBatches.length > 0) {
-        summaryParts.push(`Catalog errors: ${failBatches.map(b => `${b.accountUsername}: ${b.errorMessage}`).join('; ')}`)
-      }
+    const okBatches = res.catalogResults.filter(b => b.ok)
+    const failBatches = res.catalogResults.filter(b => !b.ok)
+    if (okBatches.length > 0) {
+      summaryParts.push(`Catalog batch OK (${okBatches.map(b => b.batchId || b.accountUsername).join(', ')})`)
     }
-    if (pushAsPin.value && res.pinResults) {
+    if (failBatches.length > 0) {
+      summaryParts.push(`Catalog errors: ${failBatches.map(b => `${b.accountUsername}: ${b.errorMessage}`).join('; ')}`)
+    }
+    if (alsoPublishPin.value && res.pinResults) {
       const pubs = res.pinResults.items.flatMap(i => i.results)
       const okPins = pubs.filter(r => r.status === 'published').length
       const skippedPins = pubs.filter(r => r.status === 'skipped').length
-      summaryParts.push(`Pins: ${okPins} published, ${skippedPins} locked/skipped`)
+      summaryParts.push(`Pins: ${okPins} published, ${skippedPins} locked`)
     }
 
     await handleLoadFeedPreview()
     emit('refresh')
-    emit('scanned', summaryParts.join(' · ') || 'Sync complete.')
+    emit('scanned', summaryParts.join(' · ') || 'Catalog sync complete.')
   } catch (err: unknown) {
     const msg = (err as { data?: { statusMessage?: string } })?.data?.statusMessage
-    emit('error', msg || 'Could not publish products from feed.')
+    emit('error', msg || 'Could not publish items from feed.')
   } finally {
     publishingDirect.value = false
   }
 }
 
 async function handleCreateFeed() {
-  const pinTargets = selectedTargets.value.filter(t => t.boardId)
-  if (pinTargets.length === 0) {
-    emit('error', 'Select at least one Pinterest account and target board to save an automated feed.')
+  if (selectedTargets.value.length === 0) {
+    emit('error', 'Select at least one Pinterest account (and target board) to save an automated feed.')
     return
   }
+
+  const syncMode = feedMode.value === 'pins'
+    ? 'pins'
+    : (alsoPublishPin.value ? 'catalog_and_pins' : 'catalog')
 
   creating.value = true
   try {
@@ -347,11 +398,25 @@ async function handleCreateFeed() {
         feedUrl: feedUrl.value,
         pollIntervalMinutes: Number(pollIntervalMinutes.value),
         maxItemsPerRun: Number(maxItemsPerRun.value),
-        targets: pinTargets.map(t => ({
-          accountId: t.accountId,
-          boardId: t.boardId!,
-          boardName: t.boardName,
-        })),
+        syncMode,
+        catalogConfig: syncMode === 'pins'
+          ? undefined
+          : {
+              country: country.value,
+              language: language.value,
+              defaultPrice: defaultPrice.value,
+              targets: selectedTargets.value.map(t => ({
+                accountId: t.accountId,
+                catalogId: t.catalogId,
+              })),
+            },
+        targets: selectedTargets.value
+          .filter(t => t.boardId)
+          .map(t => ({
+            accountId: t.accountId,
+            boardId: t.boardId!,
+            boardName: t.boardName,
+          })),
       },
     })
     name.value = ''
@@ -360,10 +425,10 @@ async function handleCreateFeed() {
     previewTitle.value = null
     selectedProductKeys.value = []
     emit('refresh')
-    emit('scanned', 'Automated feed source saved.')
+    emit('scanned', `Automated feed saved (${formatSyncMode(syncMode)}). It will scan every ${pollIntervalMinutes.value}m.`)
   } catch (err: unknown) {
     const msg = (err as { data?: { statusMessage?: string } })?.data?.statusMessage
-    emit('error', msg || 'Could not add feed source.')
+    emit('error', msg || 'Could not save automated feed.')
   } finally {
     creating.value = false
   }
@@ -441,24 +506,53 @@ async function handleDeleteFeed(feed: FeedSourceSummary) {
     <section class="card feed-card">
       <div class="feed-head">
         <div>
-          <h2>Sync Feed to Catalog &amp; Publish Pins</h2>
+          <h2>Feed Automation &amp; Publishing</h2>
           <p class="muted">
-            Load products from an RSS, Atom, or JSON Feed URL to push to Pinterest Catalogs (<code>/v5/catalogs/items/batch</code>) and/or publish Pins to specified boards.
+            Connect any RSS, Atom, or JSON Feed to auto-publish Pins to boards on a schedule—or sync e-commerce products to Pinterest Catalogs.
           </p>
+        </div>
+
+        <div class="mode-tabs" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            class="mode-tab"
+            :class="{ active: feedMode === 'pins' }"
+            :aria-selected="feedMode === 'pins'"
+            @click="feedMode = 'pins'"
+          >
+            Pin Auto-Publisher (Blogs &amp; Any Feed)
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="mode-tab"
+            :class="{ active: feedMode === 'catalog' }"
+            :aria-selected="feedMode === 'catalog'"
+            @click="feedMode = 'catalog'"
+          >
+            Catalog Product Sync (Shop)
+          </button>
         </div>
       </div>
 
       <div class="policy-banner">
-        <strong>Feed &amp; Catalog Policy Compliance:</strong>
+        <strong>Feed &amp; Pinterest Policy Compliance:</strong>
         Minimum 15-minute poll interval · <code>ETag</code>/<code>Last-Modified</code> caching (304) ·
-        <code>Retry-After</code> backoff · Locked products 🔒 cannot be re-published as duplicate Pins.
+        <code>Retry-After</code> &amp; <code>&lt;ttl&gt;</code> backoff · Cap 1–5 Pins per scan · Locked items 🔒 cannot be re-published.
       </div>
 
       <form class="feed-form" @submit.prevent="handleCreateFeed">
         <div class="form-row">
           <label class="field">
             <span>Feed Name *</span>
-            <input v-model="name" type="text" required maxlength="80" placeholder="e.g. Store Products RSS">
+            <input
+              v-model="name"
+              type="text"
+              required
+              maxlength="80"
+              :placeholder="feedMode === 'pins' ? 'e.g. Design Blog RSS' : 'e.g. Store Products Feed'"
+            >
           </label>
 
           <label class="field">
@@ -467,13 +561,19 @@ async function handleDeleteFeed(feed: FeedSourceSummary) {
           </label>
 
           <label class="field">
-            <span>Poll Interval</span>
+            <span>Auto-Scan Interval</span>
             <select v-model="pollIntervalMinutes">
               <option value="15">
                 Every 15m
               </option>
+              <option value="30">
+                Every 30m
+              </option>
               <option value="60">
                 Every 1h
+              </option>
+              <option value="180">
+                Every 3h
               </option>
               <option value="360">
                 Every 6h
@@ -485,7 +585,7 @@ async function handleDeleteFeed(feed: FeedSourceSummary) {
           </label>
 
           <label class="field">
-            <span>Max Pins / Scan</span>
+            <span>Max Items / Scan</span>
             <select v-model="maxItemsPerRun">
               <option value="1">
                 1 item
@@ -493,39 +593,41 @@ async function handleDeleteFeed(feed: FeedSourceSummary) {
               <option value="2">
                 2 items
               </option>
+              <option value="3">
+                3 items
+              </option>
               <option value="5">
-                5 items
+                5 items (max)
               </option>
             </select>
           </label>
         </div>
 
-        <div class="catalog-opts-row">
+        <div v-if="feedMode === 'catalog'" class="catalog-opts-row">
           <label class="check-opt">
-            <input v-model="pushToCatalog" type="checkbox">
-            <span>Push to Catalog (<code>UPSERT</code>)</span>
-          </label>
-          <label class="check-opt">
-            <input v-model="pushAsPin" type="checkbox">
-            <span>Publish Pin to Board</span>
+            <input v-model="alsoPublishPin" type="checkbox">
+            <span>Also publish Pin to Board</span>
           </label>
 
-          <label v-if="pushToCatalog" class="mini-field">
+          <label class="mini-field">
             <span>Country</span>
             <input v-model="country" type="text" maxlength="2" placeholder="US">
           </label>
-          <label v-if="pushToCatalog" class="mini-field">
+          <label class="mini-field">
             <span>Language</span>
             <input v-model="language" type="text" maxlength="5" placeholder="EN">
           </label>
-          <label v-if="pushToCatalog" class="mini-field wide-mini">
+          <label class="mini-field wide-mini">
             <span>Default Price (fallback)</span>
             <input v-model="defaultPrice" type="text" placeholder="29.99 USD">
           </label>
         </div>
 
         <div class="targets-wrap">
-          <span class="field-label">Select Target Pinterest Accounts, Catalogs &amp; Boards ({{ selectedTargets.length }}):</span>
+          <span class="field-label">
+            {{ feedMode === 'pins' ? 'Target Pinterest Accounts & Boards' : 'Target Pinterest Accounts, Catalogs & Boards' }}
+            ({{ selectedTargets.length }}):
+          </span>
           <div v-if="accounts.length === 0" class="muted">
             Connect a Pinterest account in Pinterest Accounts first.
           </div>
@@ -547,7 +649,7 @@ async function handleDeleteFeed(feed: FeedSourceSummary) {
                 </span>
                 <template v-else>
                   <select
-                    v-if="pushToCatalog"
+                    v-if="feedMode === 'catalog'"
                     v-model="targets[acc.id]!.catalogId"
                     class="board-select"
                     aria-label="Select catalog"
@@ -561,7 +663,7 @@ async function handleDeleteFeed(feed: FeedSourceSummary) {
                   </select>
 
                   <select
-                    v-if="pushAsPin"
+                    v-if="needsBoardSelection"
                     v-model="targets[acc.id]!.boardId"
                     class="board-select"
                     required
@@ -587,7 +689,7 @@ async function handleDeleteFeed(feed: FeedSourceSummary) {
             :disabled="previewing || !feedUrl"
             @click="handleLoadFeedPreview"
           >
-            {{ previewing ? 'Loading feed...' : 'Load Feed Products' }}
+            {{ previewing ? 'Loading feed...' : 'Load Feed Items' }}
           </button>
 
           <button
@@ -595,29 +697,39 @@ async function handleDeleteFeed(feed: FeedSourceSummary) {
             type="button"
             class="btn btn-primary"
             :disabled="publishingDirect || publishablePreviewCount === 0 || selectedTargets.length === 0"
-            @click="handlePushCatalogAndPins"
+            @click="handleDirectPublish"
           >
-            {{ publishingDirect ? 'Syncing to Pinterest...' : `Push ${publishablePreviewCount} Selected Item(s)` }}
+            <template v-if="publishingDirect">
+              Publishing...
+            </template>
+            <template v-else-if="feedMode === 'pins'">
+              Publish {{ publishablePreviewCount }} Pin(s) to Board
+            </template>
+            <template v-else>
+              Push {{ publishablePreviewCount }} Item(s) to Catalog
+            </template>
           </button>
 
-          <button type="submit" class="btn btn-secondary" :disabled="creating || selectedTargets.length === 0">
-            {{ creating ? 'Saving...' : 'Save as Automated Feed' }}
+          <button type="submit" class="btn btn-primary" :disabled="creating || selectedTargets.length === 0">
+            {{ creating ? 'Saving...' : 'Save Automated Feed' }}
           </button>
         </div>
       </form>
 
       <div v-if="previewItems.length > 0" class="preview-table-wrap">
         <div class="preview-head">
-          <strong>{{ previewTitle }} ({{ previewItems.length }} products)</strong>
-          <span class="muted">Select up to 10 products per batch to push to Catalog / Pins.</span>
+          <strong>{{ previewTitle }} ({{ previewItems.length }} items)</strong>
+          <span class="muted">
+            {{ feedMode === 'pins' ? 'Select up to 5 items to publish as Pins.' : 'Select up to 10 products to push to Catalog.' }}
+          </span>
         </div>
         <div class="table-scroll">
           <table class="feed-table">
             <thead>
               <tr>
                 <th>Select</th>
-                <th>Product</th>
-                <th>Price &amp; Stock</th>
+                <th>Item</th>
+                <th v-if="feedMode === 'catalog'">Price &amp; Stock</th>
                 <th>Pin Lock Status</th>
               </tr>
             </thead>
@@ -627,7 +739,7 @@ async function handleDeleteFeed(feed: FeedSourceSummary) {
                   <input
                     type="checkbox"
                     :checked="selectedProductKeys.includes(item.productKey)"
-                    :disabled="!item.imageUrl"
+                    :disabled="isItemLockedForSelectedPins(item)"
                     @change="togglePreviewItem(item.productKey, ($event.target as HTMLInputElement).checked)"
                   >
                 </td>
@@ -636,12 +748,12 @@ async function handleDeleteFeed(feed: FeedSourceSummary) {
                     <img v-if="item.imageUrl" :src="item.imageUrl" :alt="item.title" class="item-thumb">
                     <div>
                       <strong>{{ item.title }}</strong>
-                      <div class="muted">ID: <code>{{ item.itemId }}</code></div>
+                      <div v-if="feedMode === 'catalog'" class="muted">ID: <code>{{ item.itemId }}</code></div>
                       <div v-if="item.link" class="muted url-line">{{ item.link }}</div>
                     </div>
                   </div>
                 </td>
-                <td>
+                <td v-if="feedMode === 'catalog'">
                   <div>{{ item.price || defaultPrice }}</div>
                   <span class="badge">{{ item.availability }}</span>
                 </td>
@@ -652,7 +764,7 @@ async function handleDeleteFeed(feed: FeedSourceSummary) {
                       🔒 @{{ lock.accountUsername }} (Published)
                     </span>
                   </div>
-                  <span v-else class="badge">Not published</span>
+                  <span v-else class="badge">Ready</span>
                 </td>
               </tr>
             </tbody>
@@ -660,8 +772,13 @@ async function handleDeleteFeed(feed: FeedSourceSummary) {
         </div>
       </div>
 
-      <div v-if="feeds.length > 0" class="feeds-list">
+      <div class="feeds-list">
         <h3>Automated Feed Sources ({{ feeds.length }})</h3>
+        <div v-if="feeds.length === 0" class="empty-box">
+          No automated feeds saved yet. Enter any RSS, Atom, or JSON Feed URL above and click
+          <strong>Save Automated Feed</strong> to auto-publish new items every {{ pollIntervalMinutes }} minutes.
+        </div>
+
         <article v-for="feed in feeds" :key="feed.id" class="feed-row">
           <div class="feed-info">
             <div class="feed-title-row">
@@ -669,7 +786,9 @@ async function handleDeleteFeed(feed: FeedSourceSummary) {
               <span class="badge" :class="feed.enabled ? 'badge-success' : ''">
                 {{ feed.enabled ? 'Active' : 'Paused' }}
               </span>
+              <span class="badge">{{ formatSyncMode(feed.syncMode) }}</span>
               <span v-if="feed.lastStatus" class="badge">{{ feed.lastStatus }}</span>
+              <span v-if="feed.hasConditionalCache" class="badge">ETag/Cache</span>
             </div>
             <div class="muted url-line">{{ feed.feedUrl }}</div>
             <div class="muted">
@@ -709,7 +828,7 @@ async function handleDeleteFeed(feed: FeedSourceSummary) {
       </div>
     </section>
 
-    <section class="card feed-card">
+    <section v-if="feedMode === 'catalog' || batches.length > 0" class="card feed-card">
       <div class="feed-head">
         <div>
           <h2>Catalog Batch Sync History (<code>/v5/catalogs/items/batch</code>)</h2>
@@ -778,6 +897,14 @@ async function handleDeleteFeed(feed: FeedSourceSummary) {
   gap: 16px;
 }
 
+.feed-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
 .feed-head h2 {
   margin: 0 0 4px;
   font-size: 1.18rem;
@@ -787,6 +914,33 @@ async function handleDeleteFeed(feed: FeedSourceSummary) {
   margin: 0;
   color: var(--ink-muted);
   font-size: 0.85rem;
+}
+
+.mode-tabs {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 4px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.mode-tab {
+  border: 0;
+  background: transparent;
+  padding: 7px 12px;
+  border-radius: 7px;
+  font-size: 0.86rem;
+  font-weight: 600;
+  color: var(--ink-muted);
+  cursor: pointer;
+}
+
+.mode-tab.active {
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--shadow-sm);
 }
 
 .policy-banner {

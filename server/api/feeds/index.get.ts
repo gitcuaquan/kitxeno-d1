@@ -24,6 +24,7 @@ export default defineEventHandler(async (event) => {
         feedUrl: feed.feed_url,
         pollIntervalMinutes: feed.poll_interval_minutes,
         maxItemsPerRun: feed.max_items_per_run,
+        syncMode: feed.sync_mode || 'pins',
         targets,
         enabled: feed.enabled === 1,
         hasConditionalCache: Boolean(feed.etag || feed.last_modified),

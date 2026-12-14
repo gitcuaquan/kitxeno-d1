@@ -85,30 +85,39 @@ function extractAttr(tag: string, attrName: string): string {
   return tag.match(rx)?.[1]?.trim() ?? ''
 }
 
+function normalizeImageCandidate(raw: string): string | null {
+  const trimmed = decodeEntities(raw).trim()
+  if (!trimmed) {
+    return null
+  }
+  const normalized = trimmed.startsWith('//') ? `https:${trimmed}` : trimmed
+  return isHttpUrl(normalized) ? normalized : null
+}
+
 function extractFirstImageUrl(block: string): string | null {
   const mediaMatches = block.match(/<(?:media:content|media:thumbnail|enclosure)\b[^>]*>/gi) ?? []
   for (const tag of mediaMatches) {
-    const url = decodeEntities(extractAttr(tag, 'url'))
+    const url = normalizeImageCandidate(extractAttr(tag, 'url'))
     const medium = extractAttr(tag, 'medium').toLowerCase()
     const type = extractAttr(tag, 'type').toLowerCase()
-    if (url && isHttpUrl(url) && (!type || type.startsWith('image/') || medium === 'image' || !medium)) {
+    if (url && (!type || type.startsWith('image/') || medium === 'image' || !medium)) {
       return url
     }
   }
 
   const atomEnclosure = block.match(/<link\b[^>]*rel=["']enclosure["'][^>]*>/gi) ?? []
   for (const tag of atomEnclosure) {
-    const href = decodeEntities(extractAttr(tag, 'href'))
+    const href = normalizeImageCandidate(extractAttr(tag, 'href'))
     const type = extractAttr(tag, 'type').toLowerCase()
-    if (href && isHttpUrl(href) && (!type || type.startsWith('image/'))) {
+    if (href && (!type || type.startsWith('image/'))) {
       return href
     }
   }
 
   const decoded = decodeEntities(block)
-  const imgMatch = decoded.match(/<img\b[^>]*src=["']([^"']+)["']/i)
-  if (imgMatch?.[1] && isHttpUrl(imgMatch[1])) {
-    return imgMatch[1].trim()
+  const imgMatch = decoded.match(/<img\b[^>]*?(?:src|data-src)=["']([^"']+)["']/i)
+  if (imgMatch?.[1]) {
+    return normalizeImageCandidate(imgMatch[1])
   }
 
   return null

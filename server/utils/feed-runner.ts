@@ -8,6 +8,8 @@ export interface FeedSourceRow {
   poll_interval_minutes: number
   max_items_per_run: number
   targets_json: string
+  sync_mode?: string
+  catalog_config_json?: string | null
   enabled: number
   etag: string | null
   last_modified: string | null
@@ -345,6 +347,24 @@ export async function scanSingleFeed(
     }
   }
 
+  const syncMode = feed.sync_mode || 'pins'
+  const shouldPublishPins = syncMode === 'pins' || syncMode === 'catalog_and_pins'
+  const shouldSyncCatalog = syncMode === 'catalog' || syncMode === 'catalog_and_pins'
+
+  let catalogConfig: {
+    country?: string
+    language?: string
+    defaultPrice?: string
+    targets?: Array<{ accountId: string; catalogId?: string }>
+  } = {}
+  if (feed.catalog_config_json) {
+    try {
+      catalogConfig = JSON.parse(feed.catalog_config_json)
+    } catch {
+      catalogConfig = {}
+    }
+  }
+
   let parsedTargets: PublishTargetInput[] = []
   try {
     parsedTargets = normalizePublishTargets(JSON.parse(feed.targets_json))
@@ -411,6 +431,17 @@ export async function scanSingleFeed(
   let publishedItems = 0
   let skippedNoImage = 0
   let pinterestRateLimited = false
+  const catalogBatchItems: Array<{
+    item_id: string
+    attributes: {
+      title: string
+      description: string
+      link: string
+      image_link: string
+      price: string
+      availability: 'in stock' | 'out of stock' | 'preorder'
+    }
+  }> = []
 
   for (const item of parsed.items) {
     if (publishedItems >= maxItems || pinterestRateLimited) {
@@ -439,7 +470,31 @@ export async function scanSingleFeed(
       continue
     }
 
-    if (parsedTargets.length === 0) {
+    if (shouldSyncCatalog) {
+      catalogBatchItems.push({
+        item_id: item.itemId,
+        attributes: {
+          title: item.title,
+          description: item.description || item.title,
+          link: item.link || feed.feed_url,
+          image_link: item.imageUrl,
+          price: item.price || catalogConfig.defaultPrice || '29.99 USD',
+          availability: item.availability,
+        },
+      })
+    }
+
+    if (!shouldPublishPins || parsedTargets.length === 0) {
+      if (shouldSyncCatalog) {
+        publishedItems++
+        await db
+          .prepare(
+            `INSERT OR IGNORE INTO feed_seen_items (id, feed_id, user_id, item_key, item_title, item_link, status, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, 'catalog_queued', ?)`,
+          )
+          .bind(crypto.randomUUID(), feed.id, feed.user_id, itemKey, item.title, item.link, now)
+          .run()
+      }
       continue
     }
 
@@ -506,6 +561,28 @@ export async function scanSingleFeed(
 
     if (okCount > 0) {
       publishedItems++
+    }
+  }
+
+  if (shouldSyncCatalog && catalogBatchItems.length > 0) {
+    const catalogTargets = catalogConfig.targets?.length
+      ? catalogConfig.targets
+      : parsedTargets.map(t => ({ accountId: t.accountId }))
+    const seenAcc = new Set<string>()
+    for (const ct of catalogTargets) {
+      if (!ct.accountId || seenAcc.has(ct.accountId)) {
+        continue
+      }
+      seenAcc.add(ct.accountId)
+      await pushCatalogBatchWithDb(db, creds, feed.user_id, {
+        accountId: ct.accountId,
+        catalogId: ct.catalogId,
+        catalogType: 'RETAIL',
+        country: catalogConfig.country || 'US',
+        language: catalogConfig.language || 'EN',
+        operation: 'UPSERT',
+        items: catalogBatchItems,
+      }).catch(() => null)
     }
   }
 
