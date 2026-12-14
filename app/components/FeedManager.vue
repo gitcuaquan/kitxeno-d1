@@ -61,6 +61,7 @@ export interface FeedSourceSummary {
   pollIntervalMinutes: number
   maxItemsPerRun: number
   syncMode?: string
+  includePinLink?: boolean
   targets: Array<{ accountId: string; boardId: string; boardName?: string }>
   enabled: boolean
   hasConditionalCache: boolean
@@ -839,6 +840,9 @@ async function handleDeleteFeed(feed: FeedSourceSummary) {
                 {{ feed.enabled ? 'Active' : 'Paused' }}
               </span>
               <span class="badge">{{ formatSyncMode(feed.syncMode) }}</span>
+              <span v-if="feed.syncMode !== 'catalog'" class="badge">
+                {{ feed.includePinLink ? 'With Link' : 'Image Only' }}
+              </span>
               <span v-if="feed.lastStatus" class="badge">{{ feed.lastStatus }}</span>
               <span v-if="feed.hasConditionalCache" class="badge">ETag/Cache</span>
             </div>

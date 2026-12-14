@@ -402,6 +402,68 @@ export async function previewFeedForUser(
   }
 }
 
+async function ensureFeedPinDraft(
+  db: D1Database,
+  userId: string,
+  item: ParsedFeedItem,
+  productKey: string,
+  includeLink: boolean,
+  now: number,
+): Promise<PinDraftRow> {
+  const imageUrl = item.imageUrl || ''
+  const targetPinLink = includeLink ? (item.link ?? null) : null
+  let pin = await db
+    .prepare('SELECT * FROM pin_drafts WHERE user_id = ? AND (product_key = ? OR image_url = ?) LIMIT 1')
+    .bind(userId, productKey, imageUrl)
+    .first<PinDraftRow>()
+
+  if (!pin) {
+    pin = {
+      id: crypto.randomUUID(),
+      user_id: userId,
+      title: item.title,
+      description: item.description,
+      link: targetPinLink,
+      image_url: imageUrl,
+      alt_text: item.title,
+      product_key: productKey,
+      created_at: now,
+      updated_at: now,
+    }
+
+    await db
+      .prepare(
+        `INSERT INTO pin_drafts (
+          id, user_id, title, description, link, image_url, alt_text, product_key, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(
+        pin.id,
+        pin.user_id,
+        pin.title,
+        pin.description,
+        pin.link,
+        pin.image_url,
+        pin.alt_text,
+        pin.product_key,
+        pin.created_at,
+        pin.updated_at,
+      )
+      .run()
+    return pin
+  }
+
+  if ((pin.link ?? null) !== targetPinLink) {
+    pin = { ...pin, link: targetPinLink, updated_at: now }
+    await db
+      .prepare('UPDATE pin_drafts SET link = ?, updated_at = ? WHERE id = ? AND user_id = ?')
+      .bind(targetPinLink, now, pin.id, userId)
+      .run()
+  }
+
+  return pin
+}
+
 /**
  * Publishes selected (or latest unpublished) products from a feed URL to specified Pinterest accounts.
  */
@@ -482,53 +544,14 @@ export async function publishFromFeedUrl(
       continue
     }
 
-    let pin = await db
-      .prepare('SELECT * FROM pin_drafts WHERE user_id = ? AND (product_key = ? OR image_url = ?) LIMIT 1')
-      .bind(userId, productKey, item.imageUrl)
-      .first<PinDraftRow>()
-
-    const now = Date.now()
-    const targetPinLink = input.includeLink === true ? item.link : null
-    if (!pin) {
-      pin = {
-        id: crypto.randomUUID(),
-        user_id: userId,
-        title: item.title,
-        description: item.description,
-        link: targetPinLink,
-        image_url: item.imageUrl,
-        alt_text: item.title,
-        product_key: productKey,
-        created_at: now,
-        updated_at: now,
-      }
-
-      await db
-        .prepare(
-          `INSERT INTO pin_drafts (
-            id, user_id, title, description, link, image_url, alt_text, product_key, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .bind(
-          pin.id,
-          pin.user_id,
-          pin.title,
-          pin.description,
-          pin.link,
-          pin.image_url,
-          pin.alt_text,
-          pin.product_key,
-          pin.created_at,
-          pin.updated_at,
-        )
-        .run()
-    } else if (!targetPinLink && pin.link) {
-      pin = { ...pin, link: null, updated_at: now }
-      await db
-        .prepare('UPDATE pin_drafts SET link = NULL, updated_at = ? WHERE id = ? AND user_id = ?')
-        .bind(now, pin.id, userId)
-        .run()
-    }
+    const pin = await ensureFeedPinDraft(
+      db,
+      userId,
+      item,
+      productKey,
+      input.includeLink === true,
+      Date.now(),
+    )
 
     const results = await publishPinToTargetsWithDb(db, creds, userId, pin, input.targets)
     itemResults.push({
@@ -787,52 +810,14 @@ export async function scanSingleFeed(
     batchPinImages.add(imgSig)
 
     const productKey = await computeProductKey(item.link, item.imageUrl)
-    let pin = await db
-      .prepare('SELECT * FROM pin_drafts WHERE user_id = ? AND (product_key = ? OR image_url = ?) LIMIT 1')
-      .bind(feed.user_id, productKey, item.imageUrl)
-      .first<PinDraftRow>()
-
-    const targetPinLink = includePinLink ? item.link : null
-    if (!pin) {
-      pin = {
-        id: crypto.randomUUID(),
-        user_id: feed.user_id,
-        title: item.title,
-        description: item.description,
-        link: targetPinLink,
-        image_url: item.imageUrl,
-        alt_text: item.title,
-        product_key: productKey,
-        created_at: now,
-        updated_at: now,
-      }
-
-      await db
-        .prepare(
-          `INSERT INTO pin_drafts (
-            id, user_id, title, description, link, image_url, alt_text, product_key, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .bind(
-          pin.id,
-          pin.user_id,
-          pin.title,
-          pin.description,
-          pin.link,
-          pin.image_url,
-          pin.alt_text,
-          pin.product_key,
-          pin.created_at,
-          pin.updated_at,
-        )
-        .run()
-    } else if (!targetPinLink && pin.link) {
-      pin = { ...pin, link: null, updated_at: now }
-      await db
-        .prepare('UPDATE pin_drafts SET link = NULL, updated_at = ? WHERE id = ? AND user_id = ?')
-        .bind(now, pin.id, feed.user_id)
-        .run()
-    }
+    const pin = await ensureFeedPinDraft(
+      db,
+      feed.user_id,
+      item,
+      productKey,
+      includePinLink,
+      now,
+    )
 
     const results = await publishPinToTargetsWithDb(db, creds, feed.user_id, pin, parsedTargets)
     const okCount = results.filter(r => r.status === 'published').length

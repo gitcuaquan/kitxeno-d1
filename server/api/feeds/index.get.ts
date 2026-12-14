@@ -18,6 +18,14 @@ export default defineEventHandler(async (event) => {
       } catch {
         targets = []
       }
+      let includePinLink = false
+      if (feed.catalog_config_json) {
+        try {
+          includePinLink = JSON.parse(feed.catalog_config_json)?.includePinLink === true
+        } catch {
+          includePinLink = false
+        }
+      }
       return {
         id: feed.id,
         name: feed.name,
@@ -25,6 +33,7 @@ export default defineEventHandler(async (event) => {
         pollIntervalMinutes: feed.poll_interval_minutes,
         maxItemsPerRun: feed.max_items_per_run,
         syncMode: feed.sync_mode || 'pins',
+        includePinLink,
         targets,
         enabled: feed.enabled === 1,
         hasConditionalCache: Boolean(feed.etag || feed.last_modified),
