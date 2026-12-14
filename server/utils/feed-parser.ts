@@ -1,12 +1,16 @@
 export interface ParsedFeedItem {
   guid: string
   itemId: string
+  itemGroupId: string | null
   title: string
   link: string | null
   description: string | null
   imageUrl: string | null
   price: string | null
   availability: 'in stock' | 'out of stock' | 'preorder'
+  brand: string | null
+  color: string | null
+  size: string | null
 }
 
 export interface ParsedFeed {
@@ -95,6 +99,13 @@ function normalizeImageCandidate(raw: string): string | null {
 }
 
 function extractFirstImageUrl(block: string): string | null {
+  for (const tagName of ['g:image_link', 'image_link', 'g:additional_image_link', 'additional_image_link']) {
+    const url = normalizeImageCandidate(extractTag(block, tagName))
+    if (url) {
+      return url
+    }
+  }
+
   const mediaMatches = block.match(/<(?:media:content|media:thumbnail|enclosure)\b[^>]*>/gi) ?? []
   for (const tag of mediaMatches) {
     const url = normalizeImageCandidate(extractAttr(tag, 'url'))
@@ -114,6 +125,14 @@ function extractFirstImageUrl(block: string): string | null {
     }
   }
 
+  const imageSubTag = extractTag(block, 'image')
+  if (imageSubTag) {
+    const subUrl = normalizeImageCandidate(extractTag(imageSubTag, 'url') || imageSubTag)
+    if (subUrl) {
+      return subUrl
+    }
+  }
+
   const decoded = decodeEntities(block)
   const imgMatch = decoded.match(/<img\b[^>]*?(?:src|data-src)=["']([^"']+)["']/i)
   if (imgMatch?.[1]) {
@@ -124,11 +143,11 @@ function extractFirstImageUrl(block: string): string | null {
 }
 
 function normalizeAvailability(raw: string): 'in stock' | 'out of stock' | 'preorder' {
-  const val = raw.trim().toLowerCase()
+  const val = raw.trim().toLowerCase().replace(/_/g, ' ')
   if (val.includes('out')) {
     return 'out of stock'
   }
-  if (val.includes('preorder') || val.includes('pre-order')) {
+  if (val.includes('preorder') || val.includes('pre-order') || val.includes('backorder')) {
     return 'preorder'
   }
   return 'in stock'
@@ -198,12 +217,16 @@ function parseJsonFeed(text: string): ParsedFeed {
     items.push({
       guid,
       itemId,
+      itemGroupId: null,
       title,
       link: link && isHttpUrl(link) ? link : null,
       description,
       imageUrl,
       price,
       availability,
+      brand: null,
+      color: null,
+      size: null,
     })
   }
 
@@ -214,61 +237,94 @@ function parseJsonFeed(text: string): ParsedFeed {
   }
 }
 
-function parseXmlFeed(xml: string): ParsedFeed {
-  const ttlRaw = extractTag(xml, 'ttl')
+/**
+ * Extracts feed-level title, TTL, and Atom/RSS flavor from the XML header before the first item/entry.
+ */
+export function parseXmlHeader(headerXml: string, sampleBody = ''): {
+  title: string | null
+  ttlMinutes: number | null
+  isAtom: boolean
+} {
+  const ttlRaw = extractTag(headerXml, 'ttl')
   const ttlParsed = ttlRaw ? Number.parseInt(ttlRaw, 10) : Number.NaN
   const ttlMinutes = Number.isFinite(ttlParsed) && ttlParsed > 0 ? ttlParsed : null
+  const combined = sampleBody || headerXml
+  const isAtom = /<entry[\s>]/i.test(combined) && !/<item[\s>]/i.test(combined)
+  const feedTitle = stripHtml(extractTag(headerXml, 'title'), 120) || null
+  return { title: feedTitle, ttlMinutes, isAtom }
+}
 
-  const isAtom = /<entry[\s>]/i.test(xml) && !/<item[\s>]/i.test(xml)
-  const blocks = xml.match(isAtom ? /<entry\b[\s\S]*?<\/entry>/gi : /<item\b[\s\S]*?<\/item>/gi) ?? []
+/**
+ * Parses a single RSS `<item>`, Google Shopping `<item>` (`g:*` tags), or Atom `<entry>` XML block.
+ */
+export function parseXmlItemBlock(block: string, isAtom: boolean): ParsedFeedItem | null {
+  const title = stripHtml(extractTag(block, 'title') || extractTag(block, 'g:title'), 100)
+  if (!title) {
+    return null
+  }
+
+  let link = ''
+  if (isAtom) {
+    const linkTags = block.match(/<link\b[^>]*>/gi) ?? []
+    const alternateTag = linkTags.find(t => !extractAttr(t, 'rel') || extractAttr(t, 'rel') === 'alternate')
+    link = alternateTag ? decodeEntities(extractAttr(alternateTag, 'href')) : ''
+  } else {
+    link = decodeEntities(extractTag(block, 'link') || extractTag(block, 'g:link'))
+  }
+
+  const googleId = extractTag(block, 'g:id')
+  const rawGuid = isAtom
+    ? extractTag(block, 'id')
+    : (extractTag(block, 'guid') || googleId)
+  const guid = stripHtml(rawGuid || link || title, 512)
+  const rawProductId = googleId || extractTag(block, 'sku') || rawGuid
+  const itemId = stripHtml(rawProductId || guid, 64).replace(/[^a-zA-Z0-9_-]/g, '-') || 'item'
+  const itemGroupId = stripHtml(extractTag(block, 'g:item_group_id') || extractTag(block, 'item_group_id'), 64) || null
+  const rawDesc = isAtom
+    ? (extractTag(block, 'summary') || extractTag(block, 'content'))
+    : (extractTag(block, 'description') || extractTag(block, 'g:description') || extractTag(block, 'content:encoded'))
+
+  const description = rawDesc ? stripHtml(rawDesc, 800) : null
+  const imageUrl = extractFirstImageUrl(block)
+  const rawPrice = extractTag(block, 'g:price') || extractTag(block, 'price') || extractTag(block, 'g:sale_price')
+  const rawAvailability = extractTag(block, 'g:availability') || extractTag(block, 'availability')
+  const brand = stripHtml(extractTag(block, 'g:brand') || extractTag(block, 'brand'), 100) || null
+  const color = stripHtml(extractTag(block, 'g:color') || extractTag(block, 'color'), 64) || null
+  const size = stripHtml(extractTag(block, 'g:size') || extractTag(block, 'size'), 32) || null
+
+  return {
+    guid,
+    itemId,
+    itemGroupId,
+    title,
+    link: link && isHttpUrl(link) ? link : null,
+    description,
+    imageUrl,
+    price: rawPrice ? normalizePrice(rawPrice) : null,
+    availability: normalizeAvailability(rawAvailability || 'in stock'),
+    brand,
+    color,
+    size,
+  }
+}
+
+function parseXmlFeed(xml: string): ParsedFeed {
+  const firstEntrySplit = xml.split(/<(?:item|entry)[\s>]/i)
+  const headerSection = firstEntrySplit[0] ?? xml
+  const header = parseXmlHeader(headerSection, xml)
+  const blocks = xml.match(header.isAtom ? /<entry\b[\s\S]*?<\/entry>/gi : /<item\b[\s\S]*?<\/item>/gi) ?? []
   const items: ParsedFeedItem[] = []
 
   for (const block of blocks) {
-    const title = stripHtml(extractTag(block, 'title'), 100)
-    if (!title) {
-      continue
+    const parsed = parseXmlItemBlock(block, header.isAtom)
+    if (parsed) {
+      items.push(parsed)
     }
-
-    let link = ''
-    if (isAtom) {
-      const linkTags = block.match(/<link\b[^>]*>/gi) ?? []
-      const alternateTag = linkTags.find(t => !extractAttr(t, 'rel') || extractAttr(t, 'rel') === 'alternate')
-      link = alternateTag ? decodeEntities(extractAttr(alternateTag, 'href')) : ''
-    } else {
-      link = decodeEntities(extractTag(block, 'link'))
-    }
-
-    const rawGuid = isAtom ? extractTag(block, 'id') : extractTag(block, 'guid')
-    const guid = stripHtml(rawGuid || link || title, 512)
-    const rawProductId = extractTag(block, 'g:id') || extractTag(block, 'sku') || rawGuid
-    const itemId = stripHtml(rawProductId || guid, 64).replace(/[^a-zA-Z0-9_-]/g, '-') || 'item'
-    const rawDesc = isAtom
-      ? (extractTag(block, 'summary') || extractTag(block, 'content'))
-      : (extractTag(block, 'description') || extractTag(block, 'content:encoded'))
-
-    const description = rawDesc ? stripHtml(rawDesc, 800) : null
-    const imageUrl = extractFirstImageUrl(block)
-    const rawPrice = extractTag(block, 'g:price') || extractTag(block, 'price')
-    const rawAvailability = extractTag(block, 'g:availability') || extractTag(block, 'availability')
-
-    items.push({
-      guid,
-      itemId,
-      title,
-      link: link && isHttpUrl(link) ? link : null,
-      description,
-      imageUrl,
-      price: rawPrice ? normalizePrice(rawPrice) : null,
-      availability: normalizeAvailability(rawAvailability || 'in stock'),
-    })
   }
 
-  const headerSection = xml.split(isAtom ? /<entry[\s>]/i : /<item[\s>]/i)[0] ?? ''
-  const feedTitle = stripHtml(extractTag(headerSection, 'title'), 120) || null
-
   return {
-    title: feedTitle,
-    ttlMinutes,
+    title: header.title,
+    ttlMinutes: header.ttlMinutes,
     items,
   }
 }

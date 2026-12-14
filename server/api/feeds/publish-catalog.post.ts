@@ -49,12 +49,16 @@ export default defineEventHandler(async (event) => {
 
   const selectedItems: Array<{
     itemId: string
+    itemGroupId: string | null
     title: string
     description: string
     link: string
     imageUrl: string
     price: string
     availability: 'in stock' | 'out of stock' | 'preorder'
+    brand: string | null
+    color: string | null
+    size: string | null
     productKey: string
   }> = []
 
@@ -71,12 +75,16 @@ export default defineEventHandler(async (event) => {
     }
     selectedItems.push({
       itemId: item.itemId,
+      itemGroupId: item.itemGroupId,
       title: item.title,
       description: item.description || item.title,
       link: item.link || feedUrl,
       imageUrl: item.imageUrl,
       price: item.price || defaultPrice,
       availability: item.availability,
+      brand: item.brand,
+      color: item.color,
+      size: item.size,
       productKey,
     })
   }
@@ -107,6 +115,10 @@ export default defineEventHandler(async (event) => {
             image_link: item.imageUrl,
             price: item.price,
             availability: item.availability,
+            ...(item.itemGroupId ? { item_group_id: item.itemGroupId } : {}),
+            ...(item.brand ? { brand: item.brand } : {}),
+            ...(item.color ? { color: item.color } : {}),
+            ...(item.size ? { size: item.size } : {}),
           },
         })),
       })

@@ -33,12 +33,16 @@ interface TargetState {
 interface PreviewFeedItem {
   guid: string
   itemId: string
+  itemGroupId?: string | null
   title: string
   link: string | null
   description: string | null
   imageUrl: string | null
   price: string | null
   availability: 'in stock' | 'out of stock' | 'preorder'
+  brand?: string | null
+  color?: string | null
+  size?: string | null
   productKey: string
   lockedAccounts: Array<{
     pinterestUserId: string
@@ -268,7 +272,7 @@ async function handleLoadFeedPreview() {
       items: PreviewFeedItem[]
     }>('/api/feeds/preview', {
       method: 'POST',
-      body: { feedUrl: feedUrl.value },
+      body: { feedUrl: feedUrl.value, mode: feedMode.value },
     })
     previewTitle.value = res.feedTitle || 'Feed Preview'
     previewItems.value = res.items ?? []
@@ -572,6 +576,9 @@ async function handleDeleteFeed(feed: FeedSourceSummary) {
               <option value="60">
                 Every 1h
               </option>
+              <option value="120">
+                Every 2h
+              </option>
               <option value="180">
                 Every 3h
               </option>
@@ -748,7 +755,13 @@ async function handleDeleteFeed(feed: FeedSourceSummary) {
                     <img v-if="item.imageUrl" :src="item.imageUrl" :alt="item.title" class="item-thumb">
                     <div>
                       <strong>{{ item.title }}</strong>
-                      <div v-if="feedMode === 'catalog'" class="muted">ID: <code>{{ item.itemId }}</code></div>
+                      <div v-if="item.brand || item.color || item.size || item.price" class="muted">
+                        {{ [item.brand, item.color, item.size, item.price].filter(Boolean).join(' · ') }}
+                      </div>
+                      <div v-if="feedMode === 'catalog'" class="muted">
+                        ID: <code>{{ item.itemId }}</code>
+                        <template v-if="item.itemGroupId"> · Group: <code>{{ item.itemGroupId }}</code></template>
+                      </div>
                       <div v-if="item.link" class="muted url-line">{{ item.link }}</div>
                     </div>
                   </div>

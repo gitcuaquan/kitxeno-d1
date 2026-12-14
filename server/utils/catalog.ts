@@ -9,6 +9,10 @@ export interface CatalogItemPayload {
     image_link: string
     price: string
     availability: 'in stock' | 'out of stock' | 'preorder'
+    item_group_id?: string
+    brand?: string
+    color?: string
+    size?: string
   }
 }
 
