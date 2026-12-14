@@ -1,5 +1,9 @@
 <script setup lang="ts">
+// === Imports =====================================
+import type { TrackedPin } from '~/components/PinTrackerList.vue'
+
 // === Types =======================================
+
 interface PinterestAccount {
   id: string
   pinterestUserId: string
@@ -48,6 +52,10 @@ const route = useRoute()
 const { data: session, refresh } = await useFetch<SessionResponse>('/api/auth/session', {
   key: 'auth-session',
 })
+const { data: pinsData, refresh: refreshPins } = await useFetch<{ pins: TrackedPin[] }>('/api/pins', {
+  key: 'tracked-pins',
+  immediate: Boolean(session.value?.authenticated),
+})
 
 useSeoMeta({
   title: 'Workspace — Kitxeno',
@@ -66,6 +74,7 @@ const pins = ref<PinterestPin[]>([])
 
 // === Computed ====================================
 const accounts = computed(() => session.value?.accounts ?? [])
+const trackedPins = computed(() => pinsData.value?.pins ?? [])
 
 const activeAccount = computed(() =>
   accounts.value.find(acc => acc.id === activeAccountId.value) ?? accounts.value[0] ?? null,
@@ -81,6 +90,15 @@ watchEffect(() => {
     navigateTo('/login', { replace: true })
   }
 })
+
+watch(
+  () => session.value?.authenticated,
+  (authed) => {
+    if (authed) {
+      refreshPins()
+    }
+  },
+)
 
 // === Functions ===================================
 function formatExpiry(expiresAt: number | null): string {
@@ -161,6 +179,22 @@ async function handleDisconnect(account: PinterestAccount) {
   } finally {
     busyKey.value = null
   }
+}
+
+async function handlePinPublished(message: string) {
+  errorMessage.value = ''
+  notice.value = message
+  await refreshPins()
+}
+
+function handleNotify(message: string) {
+  errorMessage.value = ''
+  notice.value = message
+}
+
+function handlePinError(message: string) {
+  notice.value = ''
+  errorMessage.value = message
 }
 
 async function handleLogout() {
@@ -282,6 +316,20 @@ async function handleDeleteAccount() {
         </article>
       </div>
     </section>
+
+    <PinPublisher
+      :accounts="accounts"
+      @published="handlePinPublished"
+      @error="handlePinError"
+    />
+
+    <PinTrackerList
+      :pins="trackedPins"
+      :accounts="accounts"
+      @refresh="refreshPins"
+      @notify="handleNotify"
+      @error="handlePinError"
+    />
 
     <section v-if="boards.length > 0" class="card section-card">
       <div class="section-head">

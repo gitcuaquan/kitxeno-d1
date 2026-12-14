@@ -44,9 +44,9 @@ useSeoMeta({
             username, account type, business name (if applicable), and profile avatar URL.
           </li>
           <li>
-            <strong>Boards &amp; Pins (<code>boards:read</code>, <code>pins:read</code>):</strong> Board
-            titles, descriptions, and pin metadata belonging to your authorized Pinterest account when
-            displayed inside your Kitxeno workspace.
+            <strong>Boards &amp; Pins (<code>boards:read</code>, <code>pins:read</code>, <code>pins:write</code>):</strong> Board
+            titles, pin metadata, and publishing pins to the specific boards and connected accounts you
+            explicitly choose inside your Kitxeno workspace.
           </li>
           <li>
             <strong>Technical Session Metadata:</strong> Server-side session identifiers and token

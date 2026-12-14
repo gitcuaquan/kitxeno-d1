@@ -1,0 +1,242 @@
+import type { H3Event } from 'h3'
+
+export interface PinDraftRow {
+  id: string
+  user_id: string
+  title: string
+  description: string | null
+  link: string | null
+  image_url: string
+  alt_text: string | null
+  created_at: number
+  updated_at: number
+}
+
+export interface PinPublicationRow {
+  id: string
+  pin_id: string
+  user_id: string
+  pinterest_account_id: string | null
+  account_username: string
+  board_id: string
+  board_name: string | null
+  pinterest_pin_id: string | null
+  status: 'published' | 'failed'
+  error_message: string | null
+  published_at: number | null
+  created_at: number
+}
+
+export interface PublishTargetInput {
+  accountId: string
+  boardId: string
+  boardName?: string
+}
+
+export interface PublishAttemptResult {
+  accountId: string
+  accountUsername: string
+  boardId: string
+  boardName: string | null
+  status: 'published' | 'failed' | 'skipped'
+  pinterestPinId: string | null
+  errorMessage: string | null
+}
+
+/**
+ * Validates that a string is a well-formed http(s) URL.
+ */
+export function isHttpUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value)
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Sanitizes and normalizes target account/board selections for multi-account publishing.
+ */
+export function normalizePublishTargets(raw: unknown): PublishTargetInput[] {
+  if (!Array.isArray(raw)) {
+    return []
+  }
+
+  const seen = new Set<string>()
+  const targets: PublishTargetInput[] = []
+
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') {
+      continue
+    }
+    const accountId = typeof (item as PublishTargetInput).accountId === 'string'
+      ? (item as PublishTargetInput).accountId.trim()
+      : ''
+    const boardId = typeof (item as PublishTargetInput).boardId === 'string'
+      ? (item as PublishTargetInput).boardId.trim()
+      : ''
+    const boardName = typeof (item as PublishTargetInput).boardName === 'string'
+      ? (item as PublishTargetInput).boardName.trim()
+      : undefined
+
+    if (!accountId || !boardId) {
+      continue
+    }
+    const dedupeKey = `${accountId}:${boardId}`
+    if (seen.has(dedupeKey)) {
+      continue
+    }
+    seen.add(dedupeKey)
+    targets.push({ accountId, boardId, boardName })
+  }
+
+  return targets
+}
+
+/**
+ * Publishes a saved pin draft to one or more connected Pinterest accounts and records each result in D1.
+ */
+export async function publishPinToTargets(
+  event: H3Event,
+  userId: string,
+  pin: PinDraftRow,
+  targets: PublishTargetInput[],
+): Promise<PublishAttemptResult[]> {
+  if (targets.length === 0) {
+    return []
+  }
+
+  const db = useDB(event)
+  const accountsRes = await db
+    .prepare('SELECT id, username FROM pinterest_accounts WHERE user_id = ?')
+    .bind(userId)
+    .all<{ id: string; username: string }>()
+
+  const accountMap = new Map((accountsRes.results ?? []).map(acc => [acc.id, acc.username]))
+  const results: PublishAttemptResult[] = []
+
+  for (const target of targets) {
+    const accountUsername = accountMap.get(target.accountId)
+    if (!accountUsername) {
+      results.push({
+        accountId: target.accountId,
+        accountUsername: 'unknown',
+        boardId: target.boardId,
+        boardName: target.boardName ?? null,
+        status: 'failed',
+        pinterestPinId: null,
+        errorMessage: 'Connected Pinterest account not found.',
+      })
+      continue
+    }
+
+    const existing = await db
+      .prepare(
+        `SELECT status, pinterest_pin_id
+         FROM pin_publications
+         WHERE pin_id = ? AND pinterest_account_id = ? AND board_id = ?
+         LIMIT 1`,
+      )
+      .bind(pin.id, target.accountId, target.boardId)
+      .first<{ status: string; pinterest_pin_id: string | null }>()
+
+    if (existing?.status === 'published') {
+      results.push({
+        accountId: target.accountId,
+        accountUsername,
+        boardId: target.boardId,
+        boardName: target.boardName ?? null,
+        status: 'skipped',
+        pinterestPinId: existing.pinterest_pin_id,
+        errorMessage: 'Already published to this account and board.',
+      })
+      continue
+    }
+
+    const now = Date.now()
+    let status: 'published' | 'failed' = 'failed'
+    let pinterestPinId: string | null = null
+    let errorMessage: string | null = null
+    let publishedAt: number | null = null
+
+    try {
+      const accessToken = await getValidPinterestAccessToken(event, userId, target.accountId)
+      const payload: Record<string, unknown> = {
+        board_id: target.boardId,
+        title: pin.title,
+        media_source: {
+          source_type: 'image_url',
+          url: pin.image_url,
+        },
+      }
+      if (pin.description) {
+        payload.description = pin.description
+      }
+      if (pin.link) {
+        payload.link = pin.link
+      }
+      if (pin.alt_text) {
+        payload.alt_text = pin.alt_text
+      }
+
+      const created = await $fetch<{ id?: string }>('https://api.pinterest.com/v5/pins', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: payload,
+      })
+
+      pinterestPinId = created?.id ?? null
+      status = 'published'
+      publishedAt = now
+    } catch (err: unknown) {
+      const fetchErr = err as { data?: { message?: string }; statusMessage?: string; message?: string }
+      errorMessage = fetchErr?.data?.message || fetchErr?.statusMessage || fetchErr?.message || 'Pinterest API error'
+    }
+
+    await db
+      .prepare(
+        `INSERT INTO pin_publications (
+          id, pin_id, user_id, pinterest_account_id, account_username,
+          board_id, board_name, pinterest_pin_id, status, error_message, published_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(pin_id, pinterest_account_id, board_id) DO UPDATE SET
+          account_username = excluded.account_username,
+          board_name = COALESCE(excluded.board_name, pin_publications.board_name),
+          pinterest_pin_id = COALESCE(excluded.pinterest_pin_id, pin_publications.pinterest_pin_id),
+          status = excluded.status,
+          error_message = excluded.error_message,
+          published_at = COALESCE(excluded.published_at, pin_publications.published_at)`,
+      )
+      .bind(
+        crypto.randomUUID(),
+        pin.id,
+        userId,
+        target.accountId,
+        accountUsername,
+        target.boardId,
+        target.boardName ?? null,
+        pinterestPinId,
+        status,
+        errorMessage,
+        publishedAt,
+        now,
+      )
+      .run()
+
+    results.push({
+      accountId: target.accountId,
+      accountUsername,
+      boardId: target.boardId,
+      boardName: target.boardName ?? null,
+      status,
+      pinterestPinId,
+      errorMessage,
+    })
+  }
+
+  return results
+}

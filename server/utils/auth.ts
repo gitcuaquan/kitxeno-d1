@@ -2,7 +2,12 @@ import type { H3Event } from 'h3'
 
 export const SESSION_COOKIE_NAME = 'kitxeno_session'
 export const OAUTH_STATE_COOKIE_NAME = 'kitxeno_oauth_state'
-export const PINTEREST_OAUTH_SCOPES = ['user_accounts:read', 'boards:read', 'pins:read'] as const
+export const PINTEREST_OAUTH_SCOPES = [
+  'user_accounts:read',
+  'boards:read',
+  'pins:read',
+  'pins:write',
+] as const
 
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000
 const TOKEN_REFRESH_BUFFER_MS = 5 * 60 * 1000

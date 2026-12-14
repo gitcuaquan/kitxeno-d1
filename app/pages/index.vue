@@ -25,6 +25,10 @@ const scopes = [
     name: 'pins:read',
     purpose: 'Display pin metadata and previews belonging to your authorized boards.',
   },
+  {
+    name: 'pins:write',
+    purpose: 'Publish pins you create in Kitxeno to the boards and accounts you select.',
+  },
 ]
 
 const safeguards = [

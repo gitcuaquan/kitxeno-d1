@@ -10,6 +10,8 @@ export default defineEventHandler(async (event) => {
 
   const db = useDB(event)
   await db.batch([
+    db.prepare('DELETE FROM pin_publications WHERE user_id = ?').bind(session.user.id),
+    db.prepare('DELETE FROM pin_drafts WHERE user_id = ?').bind(session.user.id),
     db.prepare('DELETE FROM sessions WHERE user_id = ?').bind(session.user.id),
     db.prepare('DELETE FROM pinterest_accounts WHERE user_id = ?').bind(session.user.id),
     db.prepare('DELETE FROM users WHERE id = ?').bind(session.user.id),
