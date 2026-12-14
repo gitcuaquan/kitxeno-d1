@@ -228,6 +228,8 @@ async function handleRevokeKey(keyItem: ApiKeySummary) {
           <li><code>GET /api/v1/pins</code> — List pins &amp; multi-account publication status</li>
           <li><code>POST /api/v1/pins</code> — Create and publish 1 pin to multiple accounts</li>
           <li><code>POST /api/v1/pins/:id/publish</code> — Publish an existing pin to more accounts</li>
+          <li><code>POST /api/v1/feeds/publish</code> — Publish products from a feed URL to specified accounts</li>
+          <li><code>POST /api/v1/catalogs/items-batch</code> — Push product items batch to Pinterest Catalog</li>
         </ul>
         <pre class="code-block"><code>{{ curlExample }}</code></pre>
       </div>

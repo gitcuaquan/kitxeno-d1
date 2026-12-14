@@ -29,6 +29,10 @@ const scopes = [
     name: 'pins:write',
     purpose: 'Publish pins you create in Kitxeno to the boards and accounts you select.',
   },
+  {
+    name: 'catalogs:read / catalogs:write',
+    purpose: 'Sync product catalog items from your authorized feeds to Pinterest Catalogs.',
+  },
 ]
 
 const safeguards = [

@@ -6,8 +6,6 @@ export default defineEventHandler(async (event) => {
   const pageSize = typeof query.page_size === 'string' ? query.page_size : '12'
   const bookmark = typeof query.bookmark === 'string' ? query.bookmark : ''
 
-  const accessToken = await getValidPinterestAccessToken(event, userId, accountId)
-
   const basePath = boardId
     ? `https://api.pinterest.com/v5/boards/${encodeURIComponent(boardId)}/pins`
     : 'https://api.pinterest.com/v5/pins'
@@ -18,9 +16,11 @@ export default defineEventHandler(async (event) => {
     url.searchParams.set('bookmark', bookmark)
   }
 
-  return await $fetch(url.toString(), {
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-    },
-  })
+  return await fetchPinterestApiWithAutoRefresh(
+    useDB(event),
+    getPinterestCredentials(event),
+    userId,
+    accountId,
+    url.toString(),
+  )
 })

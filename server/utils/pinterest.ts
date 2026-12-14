@@ -1,3 +1,4 @@
+import type { D1Database } from '@cloudflare/workers-types'
 import type { H3Event } from 'h3'
 
 export interface PinDraftRow {
@@ -8,6 +9,7 @@ export interface PinDraftRow {
   link: string | null
   image_url: string
   alt_text: string | null
+  product_key: string | null
   created_at: number
   updated_at: number
 }
@@ -27,6 +29,23 @@ export interface PinPublicationRow {
   created_at: number
 }
 
+export interface PublishedProductRow {
+  id: string
+  user_id: string
+  product_key: string
+  pinterest_user_id: string
+  pinterest_account_id: string | null
+  account_username: string
+  board_id: string
+  board_name: string | null
+  pin_id: string | null
+  pinterest_pin_id: string | null
+  product_title: string
+  product_link: string | null
+  image_url: string
+  published_at: number
+}
+
 export interface PublishTargetInput {
   accountId: string
   boardId: string
@@ -43,6 +62,15 @@ export interface PublishAttemptResult {
   errorMessage: string | null
 }
 
+export interface CreatePinInput {
+  title?: string
+  description?: string
+  link?: string
+  imageUrl?: string
+  altText?: string
+  targets?: unknown
+}
+
 /**
  * Validates that a string is a well-formed http(s) URL.
  */
@@ -53,6 +81,39 @@ export function isHttpUrl(value: string): boolean {
   } catch {
     return false
   }
+}
+
+/**
+ * Normalizes a product or image URL by stripping UTM/click tracking params and trailing slashes.
+ */
+export function normalizeProductUrl(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl.trim())
+    u.hostname = u.hostname.toLowerCase()
+    u.hash = ''
+    for (const key of Array.from(u.searchParams.keys())) {
+      const lower = key.toLowerCase()
+      if (lower.startsWith('utm_') || lower === 'fbclid' || lower === 'gclid') {
+        u.searchParams.delete(key)
+      }
+    }
+    u.searchParams.sort()
+    const path = u.pathname.replace(/\/+$/, '') || '/'
+    const query = u.searchParams.toString()
+    return `${u.protocol}//${u.host}${path}${query ? `?${query}` : ''}`
+  } catch {
+    return rawUrl.trim()
+  }
+}
+
+/**
+ * Computes a deterministic product key from the product link (or image URL fallback).
+ */
+export async function computeProductKey(link: string | null, imageUrl: string): Promise<string> {
+  const basis = link && link.trim()
+    ? `url:${normalizeProductUrl(link)}`
+    : `img:${normalizeProductUrl(imageUrl)}`
+  return sha256Hex(basis)
 }
 
 /**
@@ -95,10 +156,11 @@ export function normalizePublishTargets(raw: unknown): PublishTargetInput[] {
 }
 
 /**
- * Publishes a saved pin draft to one or more connected Pinterest accounts and records each result in D1.
+ * Publishes a saved pin draft to selected accounts, blocking any product already published to an account.
  */
-export async function publishPinToTargets(
-  event: H3Event,
+export async function publishPinToTargetsWithDb(
+  db: D1Database,
+  creds: { appId: string; appSecret: string },
   userId: string,
   pin: PinDraftRow,
   targets: PublishTargetInput[],
@@ -107,18 +169,24 @@ export async function publishPinToTargets(
     return []
   }
 
-  const db = useDB(event)
-  const accountsRes = await db
-    .prepare('SELECT id, username FROM pinterest_accounts WHERE user_id = ?')
-    .bind(userId)
-    .all<{ id: string; username: string }>()
+  const productKey = pin.product_key || await computeProductKey(pin.link, pin.image_url)
 
-  const accountMap = new Map((accountsRes.results ?? []).map(acc => [acc.id, acc.username]))
+  const accountsRes = await db
+    .prepare('SELECT id, pinterest_user_id, username FROM pinterest_accounts WHERE user_id = ?')
+    .bind(userId)
+    .all<{ id: string; pinterest_user_id: string; username: string }>()
+
+  const accountMap = new Map(
+    (accountsRes.results ?? []).map(acc => [
+      acc.id,
+      { username: acc.username, pinterestUserId: acc.pinterest_user_id },
+    ]),
+  )
   const results: PublishAttemptResult[] = []
 
   for (const target of targets) {
-    const accountUsername = accountMap.get(target.accountId)
-    if (!accountUsername) {
+    const accountInfo = accountMap.get(target.accountId)
+    if (!accountInfo) {
       results.push({
         accountId: target.accountId,
         accountUsername: 'unknown',
@@ -127,6 +195,29 @@ export async function publishPinToTargets(
         status: 'failed',
         pinterestPinId: null,
         errorMessage: 'Connected Pinterest account not found.',
+      })
+      continue
+    }
+
+    const lockedProduct = await db
+      .prepare(
+        `SELECT pinterest_pin_id, board_name
+         FROM published_products
+         WHERE user_id = ? AND product_key = ? AND pinterest_user_id = ?
+         LIMIT 1`,
+      )
+      .bind(userId, productKey, accountInfo.pinterestUserId)
+      .first<{ pinterest_pin_id: string | null; board_name: string | null }>()
+
+    if (lockedProduct) {
+      results.push({
+        accountId: target.accountId,
+        accountUsername: accountInfo.username,
+        boardId: target.boardId,
+        boardName: target.boardName ?? lockedProduct.board_name ?? null,
+        status: 'skipped',
+        pinterestPinId: lockedProduct.pinterest_pin_id,
+        errorMessage: 'Product already published to this Pinterest account (locked against re-publishing).',
       })
       continue
     }
@@ -144,7 +235,7 @@ export async function publishPinToTargets(
     if (existing?.status === 'published') {
       results.push({
         accountId: target.accountId,
-        accountUsername,
+        accountUsername: accountInfo.username,
         boardId: target.boardId,
         boardName: target.boardName ?? null,
         status: 'skipped',
@@ -161,7 +252,6 @@ export async function publishPinToTargets(
     let publishedAt: number | null = null
 
     try {
-      const accessToken = await getValidPinterestAccessToken(event, userId, target.accountId)
       const payload: Record<string, unknown> = {
         board_id: target.boardId,
         title: pin.title,
@@ -180,14 +270,17 @@ export async function publishPinToTargets(
         payload.alt_text = pin.alt_text
       }
 
-      const created = await $fetch<{ id?: string }>('https://api.pinterest.com/v5/pins', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          'Content-Type': 'application/json',
+      const created = await fetchPinterestApiWithAutoRefresh<{ id?: string }>(
+        db,
+        creds,
+        userId,
+        target.accountId,
+        'https://api.pinterest.com/v5/pins',
+        {
+          method: 'POST',
+          body: payload,
         },
-        body: payload,
-      })
+      )
 
       pinterestPinId = created?.id ?? null
       status = 'published'
@@ -216,7 +309,7 @@ export async function publishPinToTargets(
         pin.id,
         userId,
         target.accountId,
-        accountUsername,
+        accountInfo.username,
         target.boardId,
         target.boardName ?? null,
         pinterestPinId,
@@ -227,9 +320,37 @@ export async function publishPinToTargets(
       )
       .run()
 
+    if (status === 'published' && publishedAt !== null) {
+      await db
+        .prepare(
+          `INSERT OR IGNORE INTO published_products (
+            id, user_id, product_key, pinterest_user_id, pinterest_account_id,
+            account_username, board_id, board_name, pin_id, pinterest_pin_id,
+            product_title, product_link, image_url, published_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .bind(
+          crypto.randomUUID(),
+          userId,
+          productKey,
+          accountInfo.pinterestUserId,
+          target.accountId,
+          accountInfo.username,
+          target.boardId,
+          target.boardName ?? null,
+          pin.id,
+          pinterestPinId,
+          pin.title,
+          pin.link,
+          pin.image_url,
+          publishedAt,
+        )
+        .run()
+    }
+
     results.push({
       accountId: target.accountId,
-      accountUsername,
+      accountUsername: accountInfo.username,
       boardId: target.boardId,
       boardName: target.boardName ?? null,
       status,
@@ -241,31 +362,44 @@ export async function publishPinToTargets(
   return results
 }
 
-export interface CreatePinInput {
-  title?: string
-  description?: string
-  link?: string
-  imageUrl?: string
-  altText?: string
-  targets?: unknown
+/**
+ * Publishes a saved pin draft to one or more connected Pinterest accounts and records each result in D1.
+ */
+export async function publishPinToTargets(
+  event: H3Event,
+  userId: string,
+  pin: PinDraftRow,
+  targets: PublishTargetInput[],
+): Promise<PublishAttemptResult[]> {
+  return publishPinToTargetsWithDb(
+    useDB(event),
+    getPinterestCredentials(event),
+    userId,
+    pin,
+    targets,
+  )
 }
 
 /**
- * Lists all saved pins and their per-account publication tracking logs for a user.
+ * Lists all saved pins, their per-account publications, and locked product account IDs for a user.
  */
 export async function listUserPins(event: H3Event, userId: string) {
   const db = useDB(event)
-  const [draftsRes, pubsRes] = await db.batch([
+  const [draftsRes, pubsRes, locksRes] = await db.batch([
     db
       .prepare('SELECT * FROM pin_drafts WHERE user_id = ? ORDER BY created_at DESC')
       .bind(userId),
     db
       .prepare('SELECT * FROM pin_publications WHERE user_id = ? ORDER BY created_at DESC')
       .bind(userId),
+    db
+      .prepare('SELECT * FROM published_products WHERE user_id = ? ORDER BY published_at DESC')
+      .bind(userId),
   ])
 
   const drafts = (draftsRes?.results ?? []) as PinDraftRow[]
   const pubs = (pubsRes?.results ?? []) as PinPublicationRow[]
+  const locks = (locksRes?.results ?? []) as PublishedProductRow[]
 
   const pubsByPin = new Map<string, Array<{
     id: string
@@ -297,6 +431,28 @@ export async function listUserPins(event: H3Event, userId: string) {
     pubsByPin.set(pub.pin_id, list)
   }
 
+  const lockedAccountsByProductKey = new Map<string, Array<{
+    pinterestUserId: string
+    accountId: string | null
+    accountUsername: string
+    boardName: string | null
+    pinterestPinId: string | null
+    publishedAt: number
+  }>>()
+
+  for (const lock of locks) {
+    const list = lockedAccountsByProductKey.get(lock.product_key) ?? []
+    list.push({
+      pinterestUserId: lock.pinterest_user_id,
+      accountId: lock.pinterest_account_id,
+      accountUsername: lock.account_username,
+      boardName: lock.board_name,
+      pinterestPinId: lock.pinterest_pin_id,
+      publishedAt: lock.published_at,
+    })
+    lockedAccountsByProductKey.set(lock.product_key, list)
+  }
+
   return drafts.map(pin => ({
     id: pin.id,
     title: pin.title,
@@ -304,14 +460,16 @@ export async function listUserPins(event: H3Event, userId: string) {
     link: pin.link,
     imageUrl: pin.image_url,
     altText: pin.alt_text,
+    productKey: pin.product_key,
     createdAt: pin.created_at,
     updatedAt: pin.updated_at,
     publications: pubsByPin.get(pin.id) ?? [],
+    lockedAccounts: pin.product_key ? (lockedAccountsByProductKey.get(pin.product_key) ?? []) : [],
   }))
 }
 
 /**
- * Validates, stores a pin draft in D1, and optionally publishes it to multiple Pinterest accounts.
+ * Validates, stores a pin draft in D1 (reusing existing product draft if same product_key), and publishes to targets.
  */
 export async function createAndPublishPin(
   event: H3Event,
@@ -342,41 +500,57 @@ export async function createAndPublishPin(
   }
 
   const db = useDB(event)
-  const now = Date.now()
-  const pin: PinDraftRow = {
-    id: crypto.randomUUID(),
-    user_id: userId,
-    title,
-    description,
-    link,
-    image_url: imageUrl,
-    alt_text: altText,
-    created_at: now,
-    updated_at: now,
-  }
+  const productKey = await computeProductKey(link, imageUrl)
+  const existingDraft = await db
+    .prepare('SELECT * FROM pin_drafts WHERE user_id = ? AND product_key = ? LIMIT 1')
+    .bind(userId, productKey)
+    .first<PinDraftRow>()
 
-  await db
-    .prepare(
-      `INSERT INTO pin_drafts (id, user_id, title, description, link, image_url, alt_text, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    )
-    .bind(
-      pin.id,
-      pin.user_id,
-      pin.title,
-      pin.description,
-      pin.link,
-      pin.image_url,
-      pin.alt_text,
-      pin.created_at,
-      pin.updated_at,
-    )
-    .run()
+  let pin: PinDraftRow
+  if (existingDraft) {
+    pin = existingDraft
+  } else {
+    const now = Date.now()
+    pin = {
+      id: crypto.randomUUID(),
+      user_id: userId,
+      title,
+      description,
+      link,
+      image_url: imageUrl,
+      alt_text: altText,
+      product_key: productKey,
+      created_at: now,
+      updated_at: now,
+    }
+
+    await db
+      .prepare(
+        `INSERT INTO pin_drafts (
+          id, user_id, title, description, link, image_url, alt_text, product_key, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(
+        pin.id,
+        pin.user_id,
+        pin.title,
+        pin.description,
+        pin.link,
+        pin.image_url,
+        pin.alt_text,
+        pin.product_key,
+        pin.created_at,
+        pin.updated_at,
+      )
+      .run()
+  }
 
   const results = await publishPinToTargets(event, userId, pin, targets)
   return {
     ok: true,
     pinId: pin.id,
+    productKey,
+    reusedExistingDraft: Boolean(existingDraft),
     results,
   }
 }
@@ -412,4 +586,3 @@ export async function publishExistingPin(
     results,
   }
 }
-

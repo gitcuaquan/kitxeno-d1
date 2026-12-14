@@ -44,9 +44,15 @@ useSeoMeta({
             username, account type, business name (if applicable), and profile avatar URL.
           </li>
           <li>
-            <strong>Boards &amp; Pins (<code>boards:read</code>, <code>pins:read</code>, <code>pins:write</code>):</strong> Board
-            titles, pin metadata, and publishing pins to the specific boards and connected accounts you
-            explicitly choose inside your Kitxeno workspace.
+            <strong>Boards, Pins &amp; Catalogs (<code>boards:read</code>, <code>pins:read</code>, <code>pins:write</code>, <code>catalogs:read</code>, <code>catalogs:write</code>):</strong> Board
+            titles, pin metadata, and publishing pins or product catalog batches to the specific boards,
+            catalogs, and connected accounts you explicitly choose inside your Kitxeno workspace
+            (including items from RSS/Atom/JSON feeds you authorize).
+          </li>
+          <li>
+            <strong>Feed Automation Metadata:</strong> Public feed URLs, conditional HTTP caching headers
+            (<code>ETag</code>/<code>Last-Modified</code>), and item hashes used solely to avoid duplicate
+            publishing and honor feed polling limits.
           </li>
           <li>
             <strong>Technical Session Metadata:</strong> Server-side session identifiers and token

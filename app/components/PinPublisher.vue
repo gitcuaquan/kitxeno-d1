@@ -1,7 +1,11 @@
 <script setup lang="ts">
+// === Imports =====================================
+import type { TrackedPin } from '~/components/PinTrackerList.vue'
+
 // === Types =======================================
 interface PinterestAccount {
   id: string
+  pinterestUserId: string
   username: string
   businessName: string | null
   accountType: string | null
@@ -30,6 +34,7 @@ interface PublishResultItem {
 // === Props & emits =================================
 const props = defineProps<{
   accounts: PinterestAccount[]
+  existingPins: TrackedPin[]
 }>()
 
 const emit = defineEmits<{
@@ -51,7 +56,7 @@ const selectedTargets = computed(() =>
   props.accounts
     .map((acc) => {
       const state = targets[acc.id]
-      if (!state?.selected || !state.boardId) {
+      if (!state?.selected || !state.boardId || isAccountLockedForCurrentProduct(acc)) {
         return null
       }
       const board = state.boards.find(b => b.id === state.boardId)
@@ -65,6 +70,56 @@ const selectedTargets = computed(() =>
 )
 
 const hasPreviewImage = computed(() => /^https?:\/\/.+/.test(imageUrl.value.trim()))
+
+function normalizeClientUrl(raw: string): string {
+  try {
+    const u = new URL(raw.trim())
+    u.hostname = u.hostname.toLowerCase()
+    u.hash = ''
+    for (const k of Array.from(u.searchParams.keys())) {
+      if (k.toLowerCase().startsWith('utm_') || k === 'fbclid' || k === 'gclid') {
+        u.searchParams.delete(k)
+      }
+    }
+    u.searchParams.sort()
+    const path = u.pathname.replace(/\/+$/, '') || '/'
+    const q = u.searchParams.toString()
+    return `${u.protocol}//${u.host}${path}${q ? `?${q}` : ''}`
+  } catch {
+    return raw.trim()
+  }
+}
+
+const matchingPin = computed(() => {
+  const normLink = link.value.trim() ? normalizeClientUrl(link.value) : ''
+  const normImg = imageUrl.value.trim() ? normalizeClientUrl(imageUrl.value) : ''
+  if (!normLink && !normImg) {
+    return null
+  }
+  return props.existingPins.find((pin) => {
+    if (normLink && pin.link) {
+      return normalizeClientUrl(pin.link) === normLink
+    }
+    if (!normLink && !pin.link && normImg) {
+      return normalizeClientUrl(pin.imageUrl) === normImg
+    }
+    return false
+  }) ?? null
+})
+
+function isAccountLockedForCurrentProduct(account: PinterestAccount): boolean {
+  const match = matchingPin.value
+  if (!match) {
+    return false
+  }
+  const lockedByUserId = (match.lockedAccounts ?? []).some(
+    l => l.pinterestUserId === account.pinterestUserId,
+  )
+  const lockedByPub = match.publications.some(
+    p => p.status === 'published' && p.accountId === account.id,
+  )
+  return lockedByUserId || lockedByPub
+}
 
 // === Watchers ====================================
 watch(
@@ -121,7 +176,11 @@ async function toggleAccount(accountId: string, checked: boolean) {
 }
 
 async function selectAllAccounts() {
-  await Promise.all(props.accounts.map(acc => toggleAccount(acc.id, true)))
+  await Promise.all(
+    props.accounts
+      .filter(acc => !isAccountLockedForCurrentProduct(acc))
+      .map(acc => toggleAccount(acc.id, true)),
+  )
 }
 
 function clearSelection() {
@@ -252,13 +311,17 @@ async function submitPin(publishNow: boolean) {
             <label class="target-check">
               <input
                 type="checkbox"
-                :checked="targets[acc.id]?.selected"
+                :checked="targets[acc.id]?.selected && !isAccountLockedForCurrentProduct(acc)"
+                :disabled="isAccountLockedForCurrentProduct(acc)"
                 @change="toggleAccount(acc.id, ($event.target as HTMLInputElement).checked)"
               >
               <span>@{{ acc.username }}</span>
+              <span v-if="isAccountLockedForCurrentProduct(acc)" class="badge badge-success">
+                🔒 Published (Locked)
+              </span>
             </label>
 
-            <div v-if="targets[acc.id]?.selected" class="board-picker">
+            <div v-if="targets[acc.id]?.selected && !isAccountLockedForCurrentProduct(acc)" class="board-picker">
               <span v-if="targets[acc.id]?.loadingBoards" class="muted">Loading boards...</span>
               <span v-else-if="targets[acc.id]?.boardError" class="err-text">
                 {{ targets[acc.id]?.boardError }}

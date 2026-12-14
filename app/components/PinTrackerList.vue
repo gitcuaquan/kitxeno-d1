@@ -2,6 +2,7 @@
 // === Types =======================================
 interface PinterestAccount {
   id: string
+  pinterestUserId: string
   username: string
 }
 
@@ -23,6 +24,15 @@ export interface PinPublication {
   createdAt: number
 }
 
+export interface LockedAccount {
+  pinterestUserId: string
+  accountId: string | null
+  accountUsername: string
+  boardName: string | null
+  pinterestPinId: string | null
+  publishedAt: number
+}
+
 export interface TrackedPin {
   id: string
   title: string
@@ -30,8 +40,10 @@ export interface TrackedPin {
   link: string | null
   imageUrl: string
   altText: string | null
+  productKey: string | null
   createdAt: number
   publications: PinPublication[]
+  lockedAccounts?: LockedAccount[]
 }
 
 // === Props & emits =================================
@@ -48,7 +60,7 @@ const emit = defineEmits<{
 
 // === State =======================================
 const filterAccount = ref('all')
-const filterStatus = ref<'all' | 'published' | 'draft' | 'failed'>('all')
+const filterStatus = ref<'all' | 'locked' | 'draft' | 'failed'>('all')
 const activePublishPinId = ref<string | null>(null)
 const extraAccountId = ref('')
 const extraBoardId = ref('')
@@ -59,20 +71,24 @@ const busyPinId = ref<string | null>(null)
 // === Computed ====================================
 const filteredPins = computed(() =>
   props.pins.filter((pin) => {
+    const locked = pin.lockedAccounts ?? []
     if (filterAccount.value !== 'all') {
-      const hasAccount = pin.publications.some(
+      const matchPub = pin.publications.some(
         p => p.accountId === filterAccount.value || p.accountUsername === filterAccount.value,
       )
-      if (!hasAccount) {
+      const matchLock = locked.some(
+        l => l.accountId === filterAccount.value || l.accountUsername === filterAccount.value,
+      )
+      if (!matchPub && !matchLock) {
         return false
       }
     }
 
-    if (filterStatus.value === 'published') {
-      return pin.publications.some(p => p.status === 'published')
+    if (filterStatus.value === 'locked') {
+      return locked.length > 0 || pin.publications.some(p => p.status === 'published')
     }
     if (filterStatus.value === 'draft') {
-      return pin.publications.length === 0
+      return locked.length === 0 && pin.publications.length === 0
     }
     if (filterStatus.value === 'failed') {
       return pin.publications.some(p => p.status === 'failed')
@@ -115,20 +131,36 @@ function formatDate(ts: number): string {
   })
 }
 
-function togglePublishMore(pinId: string) {
-  if (activePublishPinId.value === pinId) {
+function isProductLocked(pin: TrackedPin): boolean {
+  return (pin.lockedAccounts?.length ?? 0) > 0 || pin.publications.some(p => p.status === 'published')
+}
+
+function getAvailableAccounts(pin: TrackedPin): PinterestAccount[] {
+  const lockedUserIds = new Set((pin.lockedAccounts ?? []).map(l => l.pinterestUserId))
+  const lockedAccountIds = new Set(
+    pin.publications.filter(p => p.status === 'published' && p.accountId).map(p => p.accountId as string),
+  )
+  return props.accounts.filter(
+    acc => !lockedUserIds.has(acc.pinterestUserId) && !lockedAccountIds.has(acc.id),
+  )
+}
+
+function togglePublishMore(pin: TrackedPin) {
+  if (activePublishPinId.value === pin.id) {
     activePublishPinId.value = null
     return
   }
-  activePublishPinId.value = pinId
-  if (!extraAccountId.value && props.accounts[0]) {
-    extraAccountId.value = props.accounts[0].id
+  const available = getAvailableAccounts(pin)
+  if (available.length === 0) {
+    return
   }
+  activePublishPinId.value = pin.id
+  extraAccountId.value = available[0]!.id
 }
 
 async function publishToAnotherAccount(pin: TrackedPin) {
   if (!extraAccountId.value || !extraBoardId.value) {
-    emit('error', 'Please pick a Pinterest account and board.')
+    emit('error', 'Please pick an available Pinterest account and board.')
     return
   }
 
@@ -155,9 +187,9 @@ async function publishToAnotherAccount(pin: TrackedPin) {
     emit('refresh')
 
     if (item?.status === 'published') {
-      emit('notify', `Published "${pin.title}" to @${item.accountUsername}.`)
+      emit('notify', `Published "${pin.title}" to @${item.accountUsername} (locked against re-publishing).`)
     } else if (item?.status === 'skipped') {
-      emit('notify', `"${pin.title}" was already published to @${item.accountUsername} on that board.`)
+      emit('error', item.errorMessage || 'Product already published to this account.')
     } else {
       emit('error', item?.errorMessage || 'Failed to publish pin.')
     }
@@ -173,7 +205,7 @@ async function deletePin(pin: TrackedPin) {
   try {
     await $fetch(`/api/pins/${pin.id}`, { method: 'DELETE' })
     emit('refresh')
-    emit('notify', `Removed "${pin.title}" from tracking log.`)
+    emit('notify', `Removed "${pin.title}" from drafts (published account locks remain enforced).`)
   } catch {
     emit('error', 'Could not delete pin.')
   } finally {
@@ -186,8 +218,10 @@ async function deletePin(pin: TrackedPin) {
   <section class="card tracker-card">
     <div class="tracker-head">
       <div>
-        <h2>Pin Publishing Log ({{ filteredPins.length }})</h2>
-        <p class="muted">Track every pin and which Pinterest accounts/boards it has been published to.</p>
+        <h2>Product &amp; Pin Publishing Lock Table ({{ filteredPins.length }})</h2>
+        <p class="muted">
+          Products published to an account are locked 🔒 and cannot be published again to that account.
+        </p>
       </div>
 
       <div class="filters">
@@ -204,8 +238,8 @@ async function deletePin(pin: TrackedPin) {
           <option value="all">
             All statuses
           </option>
-          <option value="published">
-            Published
+          <option value="locked">
+            Published (Locked)
           </option>
           <option value="draft">
             Draft only
@@ -218,97 +252,144 @@ async function deletePin(pin: TrackedPin) {
     </div>
 
     <div v-if="filteredPins.length === 0" class="empty-box">
-      No pins match your filter yet.
+      No products or pins match your filter yet.
     </div>
 
-    <div v-else class="pins-list">
-      <article v-for="pin in filteredPins" :key="pin.id" class="pin-row">
-        <img :src="pin.imageUrl" :alt="pin.title" class="pin-thumb">
+    <div v-else class="table-wrap">
+      <table class="pin-table">
+        <thead>
+          <tr>
+            <th>Product / Pin</th>
+            <th>Status</th>
+            <th>Published Accounts (Locked)</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          <template v-for="pin in filteredPins" :key="pin.id">
+            <tr>
+              <td>
+                <div class="product-cell">
+                  <img :src="pin.imageUrl" :alt="pin.title" class="pin-thumb">
+                  <div class="product-meta">
+                    <strong>{{ pin.title }}</strong>
+                    <div class="muted">
+                      {{ formatDate(pin.createdAt) }}
+                      <template v-if="pin.productKey">
+                        · Key: <code>{{ pin.productKey.slice(0, 8) }}</code>
+                      </template>
+                    </div>
+                    <a
+                      v-if="pin.link"
+                      :href="pin.link"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="product-link"
+                    >
+                      {{ pin.link }}
+                    </a>
+                  </div>
+                </div>
+              </td>
 
-        <div class="pin-main">
-          <div class="pin-top">
-            <div>
-              <strong>{{ pin.title }}</strong>
-              <div class="muted">
-                Created {{ formatDate(pin.createdAt) }}
-                <template v-if="pin.link">
-                  · <a :href="pin.link" target="_blank" rel="noopener noreferrer">{{ pin.link }}</a>
-                </template>
-              </div>
-            </div>
+              <td>
+                <span v-if="isProductLocked(pin)" class="badge badge-success">
+                  🔒 Published · Locked
+                </span>
+                <span v-else-if="pin.publications.some(p => p.status === 'failed')" class="badge badge-failed">
+                  Failed
+                </span>
+                <span v-else class="badge">
+                  Draft
+                </span>
+              </td>
 
-            <div class="pin-actions">
-              <button
-                v-if="accounts.length > 0"
-                type="button"
-                class="btn btn-secondary btn-sm"
-                :disabled="busyPinId === pin.id"
-                @click="togglePublishMore(pin.id)"
-              >
-                + Publish to Account
-              </button>
-              <button
-                type="button"
-                class="btn btn-danger btn-sm"
-                :disabled="busyPinId === pin.id"
-                @click="deletePin(pin)"
-              >
-                Delete
-              </button>
-            </div>
-          </div>
+              <td>
+                <div class="pub-badges">
+                  <span v-if="pin.publications.length === 0 && (pin.lockedAccounts?.length ?? 0) === 0" class="muted">
+                    —
+                  </span>
 
-          <div class="pub-badges">
-            <span v-if="pin.publications.length === 0" class="badge">
-              Draft · Not published yet
-            </span>
+                  <span
+                    v-for="pub in pin.publications"
+                    :key="pub.id"
+                    class="badge"
+                    :class="pub.status === 'published' ? 'badge-success' : 'badge-failed'"
+                    :title="pub.errorMessage || pub.pinterestPinId || ''"
+                  >
+                    <template v-if="pub.status === 'published'">
+                      🔒 @{{ pub.accountUsername }} · {{ pub.boardName || pub.boardId }}
+                      <template v-if="pub.pinterestPinId">
+                        (#{{ pub.pinterestPinId }})
+                      </template>
+                    </template>
+                    <template v-else>
+                      ✕ @{{ pub.accountUsername }} · {{ pub.errorMessage || 'Failed' }}
+                    </template>
+                  </span>
+                </div>
+              </td>
 
-            <span
-              v-for="pub in pin.publications"
-              :key="pub.id"
-              class="badge"
-              :class="pub.status === 'published' ? 'badge-success' : 'badge-failed'"
-              :title="pub.errorMessage || pub.pinterestPinId || ''"
-            >
-              <template v-if="pub.status === 'published'">
-                ✓ @{{ pub.accountUsername }} · {{ pub.boardName || pub.boardId }}
-                <template v-if="pub.pinterestPinId">
-                  (#{{ pub.pinterestPinId }})
-                </template>
-              </template>
-              <template v-else>
-                ✕ @{{ pub.accountUsername }} · {{ pub.errorMessage || 'Failed' }}
-              </template>
-            </span>
-          </div>
+              <td>
+                <div class="pin-actions">
+                  <button
+                    v-if="getAvailableAccounts(pin).length > 0"
+                    type="button"
+                    class="btn btn-secondary btn-sm"
+                    :disabled="busyPinId === pin.id"
+                    @click="togglePublishMore(pin)"
+                  >
+                    + Publish to Account
+                  </button>
+                  <span v-else-if="accounts.length > 0 && isProductLocked(pin)" class="badge">
+                    All Accounts Locked
+                  </span>
 
-          <div v-if="activePublishPinId === pin.id" class="publish-more-box">
-            <select v-model="extraAccountId" class="filter-select">
-              <option v-for="acc in accounts" :key="acc.id" :value="acc.id">
-                @{{ acc.username }}
-              </option>
-            </select>
+                  <button
+                    type="button"
+                    class="btn btn-danger btn-sm"
+                    :disabled="busyPinId === pin.id"
+                    @click="deletePin(pin)"
+                  >
+                    Delete
+                  </button>
+                </div>
+              </td>
+            </tr>
 
-            <select v-model="extraBoardId" class="filter-select" :disabled="loadingBoards">
-              <option value="" disabled>
-                {{ loadingBoards ? 'Loading boards...' : 'Select board...' }}
-              </option>
-              <option v-for="b in extraBoards" :key="b.id" :value="b.id">
-                {{ b.name }}
-              </option>
-            </select>
+            <tr v-if="activePublishPinId === pin.id" class="expand-row">
+              <td colspan="4">
+                <div class="publish-more-box">
+                  <span class="muted">Only accounts that have not published this product are shown:</span>
+                  <select v-model="extraAccountId" class="filter-select">
+                    <option v-for="acc in getAvailableAccounts(pin)" :key="acc.id" :value="acc.id">
+                      @{{ acc.username }}
+                    </option>
+                  </select>
 
-            <button
-              type="button"
-              class="btn btn-primary btn-sm"
-              :disabled="busyPinId === pin.id || !extraBoardId"
-              @click="publishToAnotherAccount(pin)"
-            >
-              {{ busyPinId === pin.id ? 'Publishing...' : 'Publish Now' }}
-            </button>
-          </div>
-        </div>
-      </article>
+                  <select v-model="extraBoardId" class="filter-select" :disabled="loadingBoards">
+                    <option value="" disabled>
+                      {{ loadingBoards ? 'Loading boards...' : 'Select board...' }}
+                    </option>
+                    <option v-for="b in extraBoards" :key="b.id" :value="b.id">
+                      {{ b.name }}
+                    </option>
+                  </select>
+
+                  <button
+                    type="button"
+                    class="btn btn-primary btn-sm"
+                    :disabled="busyPinId === pin.id || !extraBoardId"
+                    @click="publishToAnotherAccount(pin)"
+                  >
+                    {{ busyPinId === pin.id ? 'Publishing...' : 'Publish Now' }}
+                  </button>
+                </div>
+              </td>
+            </tr>
+          </template>
+        </tbody>
+      </table>
     </div>
   </section>
 </template>
@@ -335,7 +416,7 @@ async function deletePin(pin: TrackedPin) {
 .muted {
   margin: 0;
   color: var(--ink-muted);
-  font-size: 0.86rem;
+  font-size: 0.85rem;
 }
 
 .filters {
@@ -362,48 +443,67 @@ async function deletePin(pin: TrackedPin) {
   color: var(--ink-muted);
 }
 
-.pins-list {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
+.table-wrap {
+  width: 100%;
+  overflow-x: auto;
 }
 
-.pin-row {
+.pin-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.9rem;
+}
+
+.pin-table th,
+.pin-table td {
+  padding: 12px 10px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: top;
+}
+
+.pin-table th {
+  font-size: 0.8rem;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--ink-muted);
+  font-weight: 700;
+}
+
+.product-cell {
   display: flex;
-  gap: 14px;
-  padding: 14px;
-  border-radius: 12px;
-  border: 1px solid var(--border);
-  background: var(--surface-muted);
+  gap: 12px;
+  align-items: flex-start;
+  min-width: 220px;
 }
 
 .pin-thumb {
-  width: 76px;
-  height: 76px;
-  border-radius: 10px;
+  width: 56px;
+  height: 56px;
+  border-radius: 8px;
   object-fit: cover;
   flex-shrink: 0;
-  background: var(--surface);
+  background: var(--surface-muted);
 }
 
-.pin-main {
-  flex: 1;
-  min-width: 0;
+.product-meta {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 2px;
+  min-width: 0;
 }
 
-.pin-top {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  gap: 10px;
+.product-link {
+  font-size: 0.82rem;
+  color: var(--accent);
+  word-break: break-all;
 }
 
 .pin-actions {
   display: flex;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
 }
 
 .btn-sm {
@@ -423,22 +523,14 @@ async function deletePin(pin: TrackedPin) {
   border-color: #fecaca;
 }
 
+.expand-row td {
+  background: var(--surface-muted);
+}
+
 .publish-more-box {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
-  padding-top: 8px;
-  border-top: 1px solid var(--border);
-}
-
-@media (max-width: 640px) {
-  .pin-row {
-    flex-direction: column;
-  }
-
-  .pin-thumb {
-    width: 100%;
-    height: 160px;
-  }
 }
 </style>

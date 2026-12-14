@@ -7,10 +7,13 @@ export const PINTEREST_OAUTH_SCOPES = [
   'boards:read',
   'pins:read',
   'pins:write',
+  'catalogs:read',
+  'catalogs:write',
 ] as const
 
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000
 const TOKEN_REFRESH_BUFFER_MS = 5 * 60 * 1000
+const PROACTIVE_REFRESH_WINDOW_MS = 7 * 24 * 60 * 60 * 1000
 
 export interface SessionUser {
   id: string
@@ -27,6 +30,8 @@ export interface PinterestAccountSummary {
   accountType: string | null
   scope: string | null
   expiresAt: number | null
+  refreshExpiresAt: number | null
+  hasRefreshToken: boolean
   updatedAt: number
 }
 
@@ -60,6 +65,8 @@ interface PinterestAccountRow {
   account_type: string | null
   scope: string | null
   expires_at: number | null
+  refresh_token_expires_at: number | null
+  refresh_token: string | null
   updated_at: number
 }
 
@@ -144,27 +151,20 @@ export async function exchangePinterestToken(
 }
 
 /**
- * Returns a valid Pinterest access token for one of the user's linked Pinterest accounts.
+ * Forces a Pinterest OAuth refresh_token exchange and persists rotated tokens in D1.
  */
-export async function getValidPinterestAccessToken(
-  event: H3Event,
+export async function forceRefreshPinterestAccessTokenWithDb(
+  db: D1Database,
+  creds: { appId: string; appSecret: string },
   userId: string,
-  accountId?: string,
-): Promise<string> {
-  const db = useDB(event)
-  const row = accountId
-    ? await db
-        .prepare(
-          'SELECT id, access_token, refresh_token, expires_at FROM pinterest_accounts WHERE id = ? AND user_id = ? LIMIT 1',
-        )
-        .bind(accountId, userId)
-        .first<TokenRow>()
-    : await db
-        .prepare(
-          'SELECT id, access_token, refresh_token, expires_at FROM pinterest_accounts WHERE user_id = ? ORDER BY updated_at DESC LIMIT 1',
-        )
-        .bind(userId)
-        .first<TokenRow>()
+  accountId: string,
+): Promise<{ accessToken: string; expiresAt: number | null; refreshExpiresAt: number | null }> {
+  const row = await db
+    .prepare(
+      'SELECT id, access_token, refresh_token, expires_at FROM pinterest_accounts WHERE id = ? AND user_id = ? LIMIT 1',
+    )
+    .bind(accountId, userId)
+    .first<TokenRow>()
 
   if (!row) {
     throw createError({
@@ -173,24 +173,19 @@ export async function getValidPinterestAccessToken(
     })
   }
 
-  const now = Date.now()
-  if (!row.expires_at || row.expires_at - now > TOKEN_REFRESH_BUFFER_MS) {
-    return row.access_token
-  }
-
   if (!row.refresh_token) {
     throw createError({
       statusCode: 401,
-      statusMessage: 'Pinterest access token expired. Please reconnect this Pinterest account.',
+      statusMessage: 'No refresh token stored for this account. Please reconnect Pinterest.',
     })
   }
 
-  const { appId, appSecret } = getPinterestCredentials(event)
-  if (!appId || !appSecret) {
+  if (!creds.appId || !creds.appSecret) {
     throw createError({ statusCode: 500, statusMessage: 'Pinterest credentials are not configured.' })
   }
 
-  const refreshed = await exchangePinterestToken(appId, appSecret, {
+  const now = Date.now()
+  const refreshed = await exchangePinterestToken(creds.appId, creds.appSecret, {
     grant_type: 'refresh_token',
     refresh_token: row.refresh_token,
   })
@@ -225,7 +220,159 @@ export async function getValidPinterestAccessToken(
     )
     .run()
 
-  return refreshed.access_token
+  return { accessToken: refreshed.access_token, expiresAt, refreshExpiresAt }
+}
+
+/**
+ * Returns a valid Pinterest access token using explicit D1 database and credentials (HTTP or Cron).
+ */
+export async function getValidPinterestAccessTokenWithDb(
+  db: D1Database,
+  creds: { appId: string; appSecret: string },
+  userId: string,
+  accountId?: string,
+): Promise<{ accountId: string; accessToken: string }> {
+  const row = accountId
+    ? await db
+        .prepare(
+          'SELECT id, access_token, refresh_token, expires_at FROM pinterest_accounts WHERE id = ? AND user_id = ? LIMIT 1',
+        )
+        .bind(accountId, userId)
+        .first<TokenRow>()
+    : await db
+        .prepare(
+          'SELECT id, access_token, refresh_token, expires_at FROM pinterest_accounts WHERE user_id = ? ORDER BY updated_at DESC LIMIT 1',
+        )
+        .bind(userId)
+        .first<TokenRow>()
+
+  if (!row) {
+    throw createError({
+      statusCode: 404,
+      statusMessage: 'Connected Pinterest account not found.',
+    })
+  }
+
+  const now = Date.now()
+  if (!row.expires_at || row.expires_at - now > TOKEN_REFRESH_BUFFER_MS) {
+    return { accountId: row.id, accessToken: row.access_token }
+  }
+
+  const refreshed = await forceRefreshPinterestAccessTokenWithDb(db, creds, userId, row.id)
+  return { accountId: row.id, accessToken: refreshed.accessToken }
+}
+
+/**
+ * Calls a Pinterest v5 API endpoint and automatically refreshes + retries once on HTTP 401.
+ */
+export async function fetchPinterestApiWithAutoRefresh<T>(
+  db: D1Database,
+  creds: { appId: string; appSecret: string },
+  userId: string,
+  accountId: string | undefined,
+  url: string,
+  options: {
+    method?: 'GET' | 'POST' | 'PATCH' | 'DELETE'
+    body?: Record<string, unknown>
+    headers?: Record<string, string>
+  } = {},
+): Promise<T> {
+  const { accountId: resolvedAccountId, accessToken } = await getValidPinterestAccessTokenWithDb(
+    db,
+    creds,
+    userId,
+    accountId,
+  )
+
+  const makeHeaders = (token: string) => ({
+    Authorization: `Bearer ${token}`,
+    ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+    ...options.headers,
+  })
+
+  try {
+    return await $fetch<T>(url, {
+      method: options.method ?? 'GET',
+      headers: makeHeaders(accessToken),
+      body: options.body,
+    })
+  } catch (err: unknown) {
+    const status = (err as { statusCode?: number; response?: { status?: number } })?.statusCode
+      ?? (err as { response?: { status?: number } })?.response?.status
+    if (status !== 401) {
+      throw err
+    }
+
+    const refreshed = await forceRefreshPinterestAccessTokenWithDb(
+      db,
+      creds,
+      userId,
+      resolvedAccountId,
+    )
+    return await $fetch<T>(url, {
+      method: options.method ?? 'GET',
+      headers: makeHeaders(refreshed.accessToken),
+      body: options.body,
+    })
+  }
+}
+
+/**
+ * Proactively refreshes Pinterest access tokens expiring within 7 days during scheduled Cron runs.
+ */
+export async function refreshExpiringPinterestTokensWithDb(
+  db: D1Database,
+  creds: { appId: string; appSecret: string },
+  limit = 10,
+): Promise<{ checked: number; refreshed: number; failed: number }> {
+  if (!creds.appId || !creds.appSecret) {
+    return { checked: 0, refreshed: 0, failed: 0 }
+  }
+
+  const threshold = Date.now() + PROACTIVE_REFRESH_WINDOW_MS
+  const rows = await db
+    .prepare(
+      `SELECT id, user_id
+       FROM pinterest_accounts
+       WHERE refresh_token IS NOT NULL
+         AND (expires_at IS NULL OR expires_at <= ?)
+       ORDER BY expires_at ASC
+       LIMIT ?`,
+    )
+    .bind(threshold, limit)
+    .all<{ id: string; user_id: string }>()
+
+  let refreshed = 0
+  let failed = 0
+  const list = rows.results ?? []
+
+  for (const item of list) {
+    try {
+      await forceRefreshPinterestAccessTokenWithDb(db, creds, item.user_id, item.id)
+      refreshed++
+    } catch {
+      failed++
+    }
+  }
+
+  return { checked: list.length, refreshed, failed }
+}
+
+/**
+ * Returns a valid Pinterest access token for one of the user's linked Pinterest accounts.
+ */
+export async function getValidPinterestAccessToken(
+  event: H3Event,
+  userId: string,
+  accountId?: string,
+): Promise<string> {
+  const { accessToken } = await getValidPinterestAccessTokenWithDb(
+    useDB(event),
+    getPinterestCredentials(event),
+    userId,
+    accountId,
+  )
+  return accessToken
 }
 
 /**
@@ -273,6 +420,8 @@ export async function getSessionData(event: H3Event): Promise<SessionData | null
         account_type,
         scope,
         expires_at,
+        refresh_token_expires_at,
+        refresh_token,
         updated_at
       FROM pinterest_accounts
       WHERE user_id = ?
@@ -290,6 +439,8 @@ export async function getSessionData(event: H3Event): Promise<SessionData | null
     accountType: acc.account_type,
     scope: acc.scope,
     expiresAt: acc.expires_at,
+    refreshExpiresAt: acc.refresh_token_expires_at,
+    hasRefreshToken: Boolean(acc.refresh_token),
     updatedAt: acc.updated_at,
   }))
 

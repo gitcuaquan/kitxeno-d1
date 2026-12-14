@@ -12,18 +12,27 @@ interface ApiKeyRow {
   revoked_at: number | null
 }
 
-function bytesToHex(bytes: Uint8Array): string {
+export function bytesToHex(bytes: Uint8Array): string {
   return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
 }
 
 /**
- * Computes a SHA-256 hex digest for storing and verifying API keys without plaintext storage.
+ * Generates cryptographically random bytes encoded as lowercase hex.
  */
-export async function hashApiKey(rawKey: string): Promise<string> {
-  const data = new TextEncoder().encode(rawKey)
+export function randomHex(byteLength = 24): string {
+  return bytesToHex(crypto.getRandomValues(new Uint8Array(byteLength)))
+}
+
+/**
+ * Computes a SHA-256 hex digest for storing and verifying tokens without plaintext storage.
+ */
+export async function sha256Hex(rawValue: string): Promise<string> {
+  const data = new TextEncoder().encode(rawValue)
   const digest = await crypto.subtle.digest('SHA-256', data)
   return bytesToHex(new Uint8Array(digest))
 }
+
+export const hashApiKey = sha256Hex
 
 /**
  * Generates a new random third-party API key along with its display prefix and SHA-256 hash.
@@ -33,10 +42,9 @@ export async function generateApiKey(): Promise<{
   keyPrefix: string
   keyHash: string
 }> {
-  const randomBytes = crypto.getRandomValues(new Uint8Array(24))
-  const rawKey = `${API_KEY_PREFIX}${bytesToHex(randomBytes)}`
+  const rawKey = `${API_KEY_PREFIX}${randomHex(24)}`
   const keyPrefix = rawKey.slice(0, 14)
-  const keyHash = await hashApiKey(rawKey)
+  const keyHash = await sha256Hex(rawKey)
   return { rawKey, keyPrefix, keyHash }
 }
 
