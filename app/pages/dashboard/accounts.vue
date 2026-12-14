@@ -20,6 +20,7 @@ interface PinterestCatalog {
 definePageMeta({ layout: 'dashboard' })
 
 // === Composables =================================
+const route = useRoute()
 const { data: session, refresh } = await useWorkspaceSession()
 
 useSeoMeta({
@@ -37,6 +38,20 @@ const loadedKind = ref<'boards' | 'catalogs' | null>(null)
 
 // === Computed ====================================
 const accounts = computed(() => session.value?.accounts ?? [])
+
+const oauthError = computed(() => {
+  const code = typeof route.query.error === 'string' ? route.query.error : ''
+  const messages: Record<string, string> = {
+    access_denied: 'Pinterest authorization was canceled.',
+    invalid_state: 'OAuth security verification (state) failed. Please try again.',
+    missing_app_id: 'Pinterest App ID (NUXT_PINTEREST_APP_ID) is not configured on this server.',
+    missing_credentials: 'Pinterest App credentials are not configured on this server.',
+    token_exchange_failed: 'Could not exchange the authorization code with Pinterest.',
+    profile_fetch_failed: 'Could not fetch your Pinterest profile after authorization.',
+    profile_incomplete: 'Pinterest did not return complete profile details.',
+  }
+  return code ? (messages[code] || `Pinterest OAuth error: ${code}`) : ''
+})
 
 // === Functions ===================================
 function formatExpiry(expiresAt: number | null): string {
@@ -137,7 +152,7 @@ async function disconnectAccount(account: WorkspaceAccount) {
     </div>
 
     <div v-if="notice" class="alert alert-success">{{ notice }}</div>
-    <div v-if="errorMessage" class="alert alert-error">{{ errorMessage }}</div>
+    <div v-if="errorMessage || oauthError" class="alert alert-error">{{ errorMessage || oauthError }}</div>
 
     <div v-if="accounts.length === 0" class="card empty-card">
       No Pinterest accounts connected yet. Click <strong>+ Connect Pinterest Account</strong> to link one.

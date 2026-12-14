@@ -1,7 +1,9 @@
-export default defineEventHandler((event) => {
+export default defineEventHandler(async (event) => {
   const { appId } = getPinterestCredentials(event)
   if (!appId) {
-    return sendRedirect(event, '/login?error=missing_app_id', 302)
+    const existing = await getSessionData(event).catch(() => null)
+    const target = existing ? '/dashboard/accounts?error=missing_app_id' : '/login?error=missing_app_id'
+    return sendRedirect(event, target, 302)
   }
 
   const origin = getRequestOrigin(event)

@@ -7,11 +7,14 @@ interface PinterestUserAccount {
 }
 
 export default defineEventHandler(async (event) => {
+  const existingSession = await getSessionData(event).catch(() => null)
+  const errorBase = existingSession ? '/dashboard/accounts' : '/login'
+
   const query = getQuery(event)
   const errorParam = typeof query.error === 'string' ? query.error : ''
   if (errorParam) {
     deleteCookie(event, OAUTH_STATE_COOKIE_NAME, { path: '/' })
-    return sendRedirect(event, `/login?error=${encodeURIComponent(errorParam)}`, 302)
+    return sendRedirect(event, `${errorBase}?error=${encodeURIComponent(errorParam)}`, 302)
   }
 
   const code = typeof query.code === 'string' ? query.code : ''
@@ -20,12 +23,12 @@ export default defineEventHandler(async (event) => {
   deleteCookie(event, OAUTH_STATE_COOKIE_NAME, { path: '/' })
 
   if (!code || !state || !expectedState || state !== expectedState) {
-    return sendRedirect(event, '/login?error=invalid_state', 302)
+    return sendRedirect(event, `${errorBase}?error=invalid_state`, 302)
   }
 
   const { appId, appSecret } = getPinterestCredentials(event)
   if (!appId || !appSecret) {
-    return sendRedirect(event, '/login?error=missing_credentials', 302)
+    return sendRedirect(event, `${errorBase}?error=missing_credentials`, 302)
   }
 
   const origin = getRequestOrigin(event)
@@ -39,11 +42,11 @@ export default defineEventHandler(async (event) => {
       redirect_uri: redirectUri,
     })
   } catch {
-    return sendRedirect(event, '/login?error=token_exchange_failed', 302)
+    return sendRedirect(event, `${errorBase}?error=token_exchange_failed`, 302)
   }
 
   if (!tokenData?.access_token) {
-    return sendRedirect(event, '/login?error=token_exchange_failed', 302)
+    return sendRedirect(event, `${errorBase}?error=token_exchange_failed`, 302)
   }
 
   let profile: PinterestUserAccount
@@ -54,17 +57,16 @@ export default defineEventHandler(async (event) => {
       },
     })
   } catch {
-    return sendRedirect(event, '/login?error=profile_fetch_failed', 302)
+    return sendRedirect(event, `${errorBase}?error=profile_fetch_failed`, 302)
   }
 
   const pinterestUserId = profile.id || profile.username
   if (!pinterestUserId || !profile.username) {
-    return sendRedirect(event, '/login?error=profile_incomplete', 302)
+    return sendRedirect(event, `${errorBase}?error=profile_incomplete`, 302)
   }
 
   const db = useDB(event)
   const now = Date.now()
-  const existingSession = await getSessionData(event)
   let targetUserId = existingSession?.user.id
 
   if (!targetUserId) {
