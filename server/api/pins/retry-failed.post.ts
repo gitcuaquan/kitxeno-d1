@@ -1,6 +1,7 @@
 interface RetryFailedBody {
   pinId?: string
   limit?: number
+  stripLink?: boolean
 }
 
 export default defineEventHandler(async (event) => {
@@ -10,5 +11,6 @@ export default defineEventHandler(async (event) => {
   return await retryFailedPinsWithDb(useDB(event), getPinterestCredentials(event), userId, {
     pinId: typeof body?.pinId === 'string' ? body.pinId : undefined,
     limit: typeof body?.limit === 'number' ? body.limit : 10,
+    stripLink: body?.stripLink === true,
   })
 })

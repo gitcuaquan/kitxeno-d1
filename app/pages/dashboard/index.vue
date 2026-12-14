@@ -78,7 +78,7 @@ const connectedUser = computed(() =>
           <NuxtLink to="/dashboard/feeds" class="btn btn-primary">
             Push Feed to Catalog / Pin
           </NuxtLink>
-          <NuxtLink to="/dashboard/pins" class="btn btn-secondary">
+          <NuxtLink to="/dashboard/pins" class="btn btn-dark">
             Create &amp; Publish Pin
           </NuxtLink>
           <a href="/api/pinterest/login" class="btn btn-secondary">
@@ -142,22 +142,27 @@ const connectedUser = computed(() =>
   text-decoration: none;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
+  transition: border-color 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease;
 }
 
 .stat-card:hover {
-  border-color: var(--accent);
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-md);
+  transform: translateY(-1px);
 }
 
 .stat-label {
-  font-size: 0.85rem;
+  font-size: 0.82rem;
   color: var(--ink-muted);
   font-weight: 600;
 }
 
 .stat-value {
-  font-size: 1.75rem;
+  font-size: 1.85rem;
   line-height: 1.1;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
 }
 
 .stat-hint {

@@ -95,6 +95,7 @@ const country = ref('US')
 const language = ref('EN')
 const defaultPrice = ref('29.99 USD')
 const alsoPublishPin = ref(true)
+const includePinLink = ref(false)
 const creating = ref(false)
 const previewing = ref(false)
 const publishingDirect = ref(false)
@@ -320,6 +321,7 @@ async function handleDirectPublish() {
           })),
           productKeys: selectedProductKeys.value,
           maxItems: 5,
+          includeLink: includePinLink.value,
         },
       })
       const pubs = res.items.flatMap(i => i.results)
@@ -367,6 +369,7 @@ async function handleDirectPublish() {
         defaultPrice: defaultPrice.value,
         publishToCatalog: true,
         publishAsPin: alsoPublishPin.value,
+        includePinLink: includePinLink.value,
         maxItems: 10,
       },
     })
@@ -418,6 +421,7 @@ async function handleCreateFeed() {
         pollIntervalMinutes: Number(pollIntervalMinutes.value),
         maxItemsPerRun: Number(maxItemsPerRun.value),
         syncMode,
+        includePinLink: includePinLink.value,
         catalogConfig: syncMode === 'pins'
           ? undefined
           : {
@@ -633,10 +637,22 @@ async function handleDeleteFeed(feed: FeedSourceSummary) {
           </label>
         </div>
 
+        <div v-if="needsBoardSelection && feedMode === 'pins'" class="catalog-opts-row">
+          <label class="check-opt">
+            <input v-model="includePinLink" type="checkbox">
+            <span>Attach Destination Link to Pins (unchecked = image Pin only, avoids spam link blocks)</span>
+          </label>
+        </div>
+
         <div v-if="feedMode === 'catalog'" class="catalog-opts-row">
           <label class="check-opt">
             <input v-model="alsoPublishPin" type="checkbox">
             <span>Also publish Pin to Board</span>
+          </label>
+
+          <label v-if="alsoPublishPin" class="check-opt">
+            <input v-model="includePinLink" type="checkbox">
+            <span>Attach Destination Link to Pins</span>
           </label>
 
           <label class="mini-field">
@@ -740,7 +756,7 @@ async function handleDeleteFeed(feed: FeedSourceSummary) {
             </template>
           </button>
 
-          <button type="submit" class="btn btn-primary" :disabled="creating || selectedTargets.length === 0">
+          <button type="submit" class="btn btn-dark" :disabled="creating || selectedTargets.length === 0">
             {{ creating ? 'Saving...' : 'Save Automated Feed' }}
           </button>
         </div>
@@ -834,7 +850,7 @@ async function handleDeleteFeed(feed: FeedSourceSummary) {
             <div v-if="feed.lastError" class="err-text">
               {{ feed.lastError }}
               <a
-                v-if="/boards:write|sufficient permissions/i.test(feed.lastError)"
+                v-if="/boards:write|sufficient permissions/i.test(feed.lastError) && accountsMissingBoardsWrite.length > 0"
                 href="/api/pinterest/login"
                 class="reconnect-inline"
               >
@@ -862,7 +878,7 @@ async function handleDeleteFeed(feed: FeedSourceSummary) {
             </button>
             <button
               type="button"
-              class="btn btn-danger btn-sm"
+              class="btn btn-ghost btn-sm btn-del"
               :disabled="busyId !== null"
               @click="handleDeleteFeed(feed)"
             >
@@ -1120,9 +1136,9 @@ async function handleDeleteFeed(feed: FeedSourceSummary) {
 
 .preview-table-wrap {
   border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 14px;
-  background: var(--surface-muted);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--surface);
 }
 
 .preview-head {
@@ -1130,7 +1146,9 @@ async function handleDeleteFeed(feed: FeedSourceSummary) {
   flex-wrap: wrap;
   justify-content: space-between;
   gap: 8px;
-  margin-bottom: 10px;
+  padding: 12px 14px;
+  background: var(--surface-subtle);
+  border-bottom: 1px solid var(--border);
 }
 
 .table-scroll {
@@ -1141,15 +1159,32 @@ async function handleDeleteFeed(feed: FeedSourceSummary) {
 .feed-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 0.88rem;
+  font-size: 0.87rem;
 }
 
 .feed-table th,
 .feed-table td {
-  padding: 9px 8px;
+  padding: 10px 14px;
   border-bottom: 1px solid var(--border);
   text-align: left;
   vertical-align: middle;
+}
+
+.feed-table th {
+  background: var(--surface-subtle);
+  font-size: 0.74rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-muted);
+  font-weight: 700;
+}
+
+.feed-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.feed-table tbody tr:hover td {
+  background: var(--surface-subtle);
 }
 
 .item-cell {
@@ -1161,9 +1196,11 @@ async function handleDeleteFeed(feed: FeedSourceSummary) {
 .item-thumb {
   width: 44px;
   height: 44px;
-  border-radius: 6px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
   object-fit: cover;
   flex-shrink: 0;
+  background: var(--surface-muted);
 }
 
 .lock-pills {
@@ -1173,12 +1210,13 @@ async function handleDeleteFeed(feed: FeedSourceSummary) {
 }
 
 .empty-box {
-  padding: 18px;
-  border-radius: 12px;
-  border: 1px dashed var(--border);
-  background: var(--surface-muted);
+  padding: 22px;
+  border-radius: 10px;
+  border: 1px dashed var(--border-strong);
+  background: var(--surface-subtle);
   color: var(--ink-muted);
-  font-size: 0.9rem;
+  font-size: 0.88rem;
+  text-align: center;
 }
 
 .feeds-list {
@@ -1189,19 +1227,24 @@ async function handleDeleteFeed(feed: FeedSourceSummary) {
 
 .feeds-list h3 {
   margin: 4px 0 0;
-  font-size: 1rem;
+  font-size: 0.98rem;
 }
 
 .feed-row {
   padding: 14px 16px;
-  border-radius: 12px;
+  border-radius: 10px;
   border: 1px solid var(--border);
-  background: var(--surface-muted);
+  background: var(--surface-subtle);
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  transition: border-color 0.14s ease;
+}
+
+.feed-row:hover {
+  border-color: var(--border-strong);
 }
 
 .feed-info {
@@ -1217,6 +1260,13 @@ async function handleDeleteFeed(feed: FeedSourceSummary) {
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+}
+
+.feed-table .url-line {
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .url-line {
@@ -1251,12 +1301,18 @@ async function handleDeleteFeed(feed: FeedSourceSummary) {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 12px 14px;
+  padding: 12px 16px;
   border-radius: 10px;
   background: var(--danger-soft);
   color: var(--danger);
-  border: 1px solid #fecaca;
-  font-size: 0.88rem;
+  border: 1px solid var(--danger-border);
+  border-left: 3px solid var(--danger);
+  font-size: 0.86rem;
+}
+
+.btn-del:hover:not(:disabled) {
+  background: var(--danger-soft);
+  color: var(--danger);
 }
 
 .reconnect-inline {

@@ -291,8 +291,8 @@ async function submitPin(publishNow: boolean) {
         </label>
 
         <label class="field">
-          <span>Destination Link</span>
-          <input v-model="link" type="url" placeholder="https://kitxeno.com/...">
+          <span>Destination Link (optional — leave blank for standard Pin)</span>
+          <input v-model="link" type="url" placeholder="https://kitxeno.com/... (optional)">
         </label>
 
         <label class="field">
@@ -379,7 +379,7 @@ async function submitPin(publishNow: boolean) {
           </button>
           <button
             type="button"
-            class="btn btn-secondary"
+            class="btn btn-dark"
             :disabled="submitting || !title || !imageUrl"
             @click="submitPin(false)"
           >
@@ -530,13 +530,14 @@ async function submitPin(publishNow: boolean) {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 12px 14px;
+  padding: 12px 16px;
   margin-bottom: 14px;
   border-radius: 10px;
   background: var(--danger-soft);
   color: var(--danger);
-  border: 1px solid #fecaca;
-  font-size: 0.88rem;
+  border: 1px solid var(--danger-border);
+  border-left: 3px solid var(--danger);
+  font-size: 0.86rem;
 }
 
 .submit-row {

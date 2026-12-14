@@ -414,6 +414,7 @@ export async function publishFromFeedUrl(
     targets: PublishTargetInput[]
     productKeys?: string[]
     maxItems?: number
+    includeLink?: boolean
   },
 ) {
   if (input.targets.length === 0) {
@@ -487,13 +488,14 @@ export async function publishFromFeedUrl(
       .first<PinDraftRow>()
 
     const now = Date.now()
+    const targetPinLink = input.includeLink === true ? item.link : null
     if (!pin) {
       pin = {
         id: crypto.randomUUID(),
         user_id: userId,
         title: item.title,
         description: item.description,
-        link: item.link,
+        link: targetPinLink,
         image_url: item.imageUrl,
         alt_text: item.title,
         product_key: productKey,
@@ -520,6 +522,12 @@ export async function publishFromFeedUrl(
           pin.updated_at,
         )
         .run()
+    } else if (!targetPinLink && pin.link) {
+      pin = { ...pin, link: null, updated_at: now }
+      await db
+        .prepare('UPDATE pin_drafts SET link = NULL, updated_at = ? WHERE id = ? AND user_id = ?')
+        .bind(now, pin.id, userId)
+        .run()
     }
 
     const results = await publishPinToTargetsWithDb(db, creds, userId, pin, input.targets)
@@ -531,6 +539,10 @@ export async function publishFromFeedUrl(
     })
 
     if (results.some(r => r.permissionError || isPinterestPermissionError(r.errorMessage))) {
+      break
+    }
+
+    if (results.some(r => r.linkBlocked || isPinterestBlockedLinkError(r.errorMessage))) {
       break
     }
 
@@ -578,6 +590,7 @@ export async function scanSingleFeed(
     country?: string
     language?: string
     defaultPrice?: string
+    includePinLink?: boolean
     targets?: Array<{ accountId: string; catalogId?: string }>
   } = {}
   if (feed.catalog_config_json) {
@@ -587,6 +600,7 @@ export async function scanSingleFeed(
       catalogConfig = {}
     }
   }
+  const includePinLink = catalogConfig.includePinLink === true
 
   let parsedTargets: PublishTargetInput[] = []
   try {
@@ -679,6 +693,7 @@ export async function scanSingleFeed(
   let skippedNoImage = 0
   let pinterestRateLimited = false
   let permissionErrorMessage: string | null = null
+  let linkBlockedMessage: string | null = null
   let lastFailMessage: string | null = null
   const batchPinImages = new Set<string>()
   const catalogBatchItems: Array<{
@@ -698,7 +713,13 @@ export async function scanSingleFeed(
   }> = []
 
   for (const item of parsed.items) {
-    if (publishedItems >= maxItems || attemptedItems >= maxItems || pinterestRateLimited || permissionErrorMessage) {
+    if (
+      publishedItems >= maxItems
+      || attemptedItems >= maxItems
+      || pinterestRateLimited
+      || permissionErrorMessage
+      || linkBlockedMessage
+    ) {
       break
     }
 
@@ -771,13 +792,14 @@ export async function scanSingleFeed(
       .bind(feed.user_id, productKey, item.imageUrl)
       .first<PinDraftRow>()
 
+    const targetPinLink = includePinLink ? item.link : null
     if (!pin) {
       pin = {
         id: crypto.randomUUID(),
         user_id: feed.user_id,
         title: item.title,
         description: item.description,
-        link: item.link,
+        link: targetPinLink,
         image_url: item.imageUrl,
         alt_text: item.title,
         product_key: productKey,
@@ -804,6 +826,12 @@ export async function scanSingleFeed(
           pin.updated_at,
         )
         .run()
+    } else if (!targetPinLink && pin.link) {
+      pin = { ...pin, link: null, updated_at: now }
+      await db
+        .prepare('UPDATE pin_drafts SET link = NULL, updated_at = ? WHERE id = ? AND user_id = ?')
+        .bind(now, pin.id, feed.user_id)
+        .run()
     }
 
     const results = await publishPinToTargetsWithDb(db, creds, feed.user_id, pin, parsedTargets)
@@ -821,6 +849,11 @@ export async function scanSingleFeed(
     const permFail = results.find(r => r.permissionError || isPinterestPermissionError(r.errorMessage))
     if (permFail) {
       permissionErrorMessage = permFail.errorMessage || "Missing Pinterest permission (Missing: ['boards:write']). Reconnect Pinterest on Dashboard > Accounts."
+    }
+
+    const linkFail = results.find(r => r.linkBlocked || isPinterestBlockedLinkError(r.errorMessage))
+    if (linkFail) {
+      linkBlockedMessage = linkFail.errorMessage || 'Pinterest blocked this link because it may lead to spam.'
     }
 
     if (failCount > 0) {
@@ -873,16 +906,18 @@ export async function scanSingleFeed(
     }
   }
 
-  const finalStatus: FeedScanSummary['status'] = permissionErrorMessage
+  const finalStatus: FeedScanSummary['status'] = (permissionErrorMessage || linkBlockedMessage)
     ? 'error'
     : (pinterestRateLimited
         ? 'rate_limited'
         : (publishedItems === 0 && failedItems > 0 ? 'error' : 'ok'))
   const finalError = permissionErrorMessage
     ? permissionErrorMessage
-    : (pinterestRateLimited
-        ? 'Paused remaining items due to Pinterest rate limit.'
-        : (publishedItems === 0 && failedItems > 0 ? (lastFailMessage || 'Failed to publish pins.') : null))
+    : (linkBlockedMessage
+        ? linkBlockedMessage
+        : (pinterestRateLimited
+            ? 'Paused remaining items due to Pinterest rate limit.'
+            : (publishedItems === 0 && failedItems > 0 ? (lastFailMessage || 'Failed to publish pins.') : null)))
 
   await db
     .prepare(
@@ -917,11 +952,13 @@ export async function scanSingleFeed(
     permissionError: Boolean(permissionErrorMessage),
     message: permissionErrorMessage
       ? `Permission error: ${permissionErrorMessage}`
-      : (pinterestRateLimited
-          ? `Published ${publishedItems} pin(s) before pausing for Pinterest rate limit.`
-          : (publishedItems === 0 && failedItems > 0
-              ? `Failed ${failedItems} pin(s): ${lastFailMessage || 'See pin log for details.'}`
-              : `Scanned feed: published ${publishedItems} new pin(s), skipped ${skippedNoImage} without image.`)),
+      : (linkBlockedMessage
+          ? `Link blocked by Pinterest: ${linkBlockedMessage}`
+          : (pinterestRateLimited
+              ? `Published ${publishedItems} pin(s) before pausing for Pinterest rate limit.`
+              : (publishedItems === 0 && failedItems > 0
+                  ? `Failed ${failedItems} pin(s): ${lastFailMessage || 'See pin log for details.'}`
+                  : `Scanned feed: published ${publishedItems} new pin(s), skipped ${skippedNoImage} without image.`))),
   }
 }
 

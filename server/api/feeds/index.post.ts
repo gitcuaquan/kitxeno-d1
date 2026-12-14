@@ -4,6 +4,7 @@ interface CreateFeedBody {
   pollIntervalMinutes?: number
   maxItemsPerRun?: number
   syncMode?: string
+  includePinLink?: boolean
   catalogConfig?: {
     country?: string
     language?: string
@@ -56,12 +57,14 @@ export default defineEventHandler(async (event) => {
     })
   }
 
+  const includePinLink = body?.includePinLink === true
   const catalogConfigJson = syncMode === 'pins'
-    ? null
+    ? (includePinLink ? JSON.stringify({ includePinLink: true }) : null)
     : JSON.stringify({
         country: (body?.catalogConfig?.country || 'US').trim().toUpperCase().slice(0, 2) || 'US',
         language: (body?.catalogConfig?.language || 'EN').trim().toUpperCase().slice(0, 5) || 'EN',
         defaultPrice: (body?.catalogConfig?.defaultPrice || '29.99 USD').trim(),
+        includePinLink,
         targets: catalogTargets,
       })
 

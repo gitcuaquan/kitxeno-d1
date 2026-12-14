@@ -14,6 +14,7 @@ interface PublishFeedCatalogBody {
   defaultPrice?: string
   publishToCatalog?: boolean
   publishAsPin?: boolean
+  includePinLink?: boolean
   maxItems?: number
 }
 
@@ -139,6 +140,7 @@ export default defineEventHandler(async (event) => {
         targets: pinTargets,
         productKeys: selectedItems.map(i => i.productKey),
         maxItems: Math.min(selectedItems.length, 5),
+        includeLink: body?.includePinLink === true,
       })
     }
   }

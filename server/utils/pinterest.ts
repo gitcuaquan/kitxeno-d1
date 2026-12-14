@@ -61,6 +61,7 @@ export interface PublishAttemptResult {
   pinterestPinId: string | null
   errorMessage: string | null
   permissionError?: boolean
+  linkBlocked?: boolean
 }
 
 /**
@@ -71,6 +72,16 @@ export function isPinterestPermissionError(message: string | null | undefined): 
     return false
   }
   return /boards:write|sufficient permissions|correct set of scopes|missing:\s*\[/i.test(message)
+}
+
+/**
+ * Returns true when Pinterest's spam filter rejects the destination/media link.
+ */
+export function isPinterestBlockedLinkError(message: string | null | undefined): boolean {
+  if (!message) {
+    return false
+  }
+  return /blocked this link|lead to spam/i.test(message)
 }
 
 export interface CreatePinInput {
@@ -261,6 +272,7 @@ export async function publishPinToTargetsWithDb(
     let pinterestPinId: string | null = null
     let errorMessage: string | null = null
     let permissionError = false
+    let linkBlocked = false
     let publishedAt: number | null = null
 
     try {
@@ -301,9 +313,14 @@ export async function publishPinToTargetsWithDb(
       const fetchErr = err as { data?: { message?: string }; statusMessage?: string; message?: string }
       const rawError = fetchErr?.data?.message || fetchErr?.statusMessage || fetchErr?.message || 'Pinterest API error'
       permissionError = isPinterestPermissionError(rawError)
-      errorMessage = permissionError
-        ? `${rawError} — Reconnect your Pinterest account on Dashboard > Accounts to grant boards:write.`
-        : rawError
+      linkBlocked = isPinterestBlockedLinkError(rawError)
+      if (permissionError) {
+        errorMessage = `${rawError} — Reconnect your Pinterest account on Dashboard > Accounts to grant boards:write.`
+      } else if (linkBlocked) {
+        errorMessage = `${rawError} — Claim/verify your domain in Pinterest Business Settings or appeal the domain block in Pinterest Help Center.`
+      } else {
+        errorMessage = rawError
+      }
     }
 
     await db
@@ -373,6 +390,7 @@ export async function publishPinToTargetsWithDb(
       pinterestPinId,
       errorMessage,
       ...(permissionError ? { permissionError: true } : {}),
+      ...(linkBlocked ? { linkBlocked: true } : {}),
     })
   }
 
@@ -611,7 +629,7 @@ export async function retryFailedPinsWithDb(
   db: D1Database,
   creds: { appId: string; appSecret: string },
   userId: string,
-  options: { pinId?: string; limit?: number } = {},
+  options: { pinId?: string; limit?: number; stripLink?: boolean } = {},
 ) {
   const maxBatch = Math.min(Math.max(Math.round(options.limit ?? 10), 1), 15)
   const pinFilter = options.pinId?.trim() || null
@@ -666,16 +684,25 @@ export async function retryFailedPinsWithDb(
   let publishedCount = 0
   let failedCount = 0
   let permissionWarning: string | null = null
+  let linkBlockedWarning: string | null = null
   const items: Array<{ pinId: string; title: string; results: PublishAttemptResult[] }> = []
 
   for (const [pinId, targets] of targetsByPin.entries()) {
-    const pin = await db
+    let pin = await db
       .prepare('SELECT * FROM pin_drafts WHERE id = ? AND user_id = ? LIMIT 1')
       .bind(pinId, userId)
       .first<PinDraftRow>()
 
     if (!pin) {
       continue
+    }
+
+    if (options.stripLink && pin.link) {
+      pin = { ...pin, link: null, updated_at: Date.now() }
+      await db
+        .prepare('UPDATE pin_drafts SET link = NULL, updated_at = ? WHERE id = ? AND user_id = ?')
+        .bind(pin.updated_at, pin.id, userId)
+        .run()
     }
 
     const results = await publishPinToTargetsWithDb(db, creds, userId, pin, targets)
@@ -703,17 +730,24 @@ export async function retryFailedPinsWithDb(
       break
     }
 
+    const linkFail = results.find(r => r.linkBlocked || isPinterestBlockedLinkError(r.errorMessage))
+    if (linkFail) {
+      linkBlockedWarning = linkFail.errorMessage || 'Pinterest blocked this link as potential spam.'
+      break
+    }
+
     if (results.some(r => r.errorMessage?.toLowerCase().includes('rate') || r.errorMessage?.includes('429'))) {
       break
     }
   }
 
   return {
-    ok: failedCount === 0 && !permissionWarning,
+    ok: failedCount === 0 && !permissionWarning && !linkBlockedWarning,
     retriedPins: items.length,
     publishedCount,
     failedCount,
     permissionWarning,
+    linkBlockedWarning,
     items,
   }
 }

@@ -3,6 +3,7 @@ interface PublishFeedBody {
   targets?: unknown
   productKeys?: unknown
   maxItems?: number
+  includeLink?: boolean
 }
 
 export default defineEventHandler(async (event) => {
@@ -17,5 +18,6 @@ export default defineEventHandler(async (event) => {
     targets: normalizePublishTargets(body?.targets),
     productKeys,
     maxItems: body?.maxItems,
+    includeLink: body?.includeLink === true,
   })
 })

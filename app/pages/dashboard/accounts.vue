@@ -319,6 +319,7 @@ async function disconnectAccount(account: WorkspaceAccount) {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  border-left: 3px solid var(--danger);
 }
 
 .scope-missing {
