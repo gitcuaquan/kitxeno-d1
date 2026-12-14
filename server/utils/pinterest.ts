@@ -240,3 +240,176 @@ export async function publishPinToTargets(
 
   return results
 }
+
+export interface CreatePinInput {
+  title?: string
+  description?: string
+  link?: string
+  imageUrl?: string
+  altText?: string
+  targets?: unknown
+}
+
+/**
+ * Lists all saved pins and their per-account publication tracking logs for a user.
+ */
+export async function listUserPins(event: H3Event, userId: string) {
+  const db = useDB(event)
+  const [draftsRes, pubsRes] = await db.batch([
+    db
+      .prepare('SELECT * FROM pin_drafts WHERE user_id = ? ORDER BY created_at DESC')
+      .bind(userId),
+    db
+      .prepare('SELECT * FROM pin_publications WHERE user_id = ? ORDER BY created_at DESC')
+      .bind(userId),
+  ])
+
+  const drafts = (draftsRes?.results ?? []) as PinDraftRow[]
+  const pubs = (pubsRes?.results ?? []) as PinPublicationRow[]
+
+  const pubsByPin = new Map<string, Array<{
+    id: string
+    accountId: string | null
+    accountUsername: string
+    boardId: string
+    boardName: string | null
+    pinterestPinId: string | null
+    status: 'published' | 'failed'
+    errorMessage: string | null
+    publishedAt: number | null
+    createdAt: number
+  }>>()
+
+  for (const pub of pubs) {
+    const list = pubsByPin.get(pub.pin_id) ?? []
+    list.push({
+      id: pub.id,
+      accountId: pub.pinterest_account_id,
+      accountUsername: pub.account_username,
+      boardId: pub.board_id,
+      boardName: pub.board_name,
+      pinterestPinId: pub.pinterest_pin_id,
+      status: pub.status,
+      errorMessage: pub.error_message,
+      publishedAt: pub.published_at,
+      createdAt: pub.created_at,
+    })
+    pubsByPin.set(pub.pin_id, list)
+  }
+
+  return drafts.map(pin => ({
+    id: pin.id,
+    title: pin.title,
+    description: pin.description,
+    link: pin.link,
+    imageUrl: pin.image_url,
+    altText: pin.alt_text,
+    createdAt: pin.created_at,
+    updatedAt: pin.updated_at,
+    publications: pubsByPin.get(pin.id) ?? [],
+  }))
+}
+
+/**
+ * Validates, stores a pin draft in D1, and optionally publishes it to multiple Pinterest accounts.
+ */
+export async function createAndPublishPin(
+  event: H3Event,
+  userId: string,
+  body: CreatePinInput,
+) {
+  const title = (body?.title || '').trim()
+  const description = (body?.description || '').trim() || null
+  const link = (body?.link || '').trim() || null
+  const imageUrl = (body?.imageUrl || '').trim()
+  const altText = (body?.altText || '').trim() || null
+  const targets = normalizePublishTargets(body?.targets)
+
+  if (!title || title.length > 100) {
+    throw createError({ statusCode: 400, statusMessage: 'Title is required (max 100 characters).' })
+  }
+  if (!imageUrl || !isHttpUrl(imageUrl)) {
+    throw createError({ statusCode: 400, statusMessage: 'A valid public http(s) imageUrl is required.' })
+  }
+  if (link && (!isHttpUrl(link) || link.length > 2048)) {
+    throw createError({ statusCode: 400, statusMessage: 'Destination link must be a valid http(s) URL.' })
+  }
+  if (description && description.length > 800) {
+    throw createError({ statusCode: 400, statusMessage: 'Description max length is 800 characters.' })
+  }
+  if (altText && altText.length > 500) {
+    throw createError({ statusCode: 400, statusMessage: 'Alt text max length is 500 characters.' })
+  }
+
+  const db = useDB(event)
+  const now = Date.now()
+  const pin: PinDraftRow = {
+    id: crypto.randomUUID(),
+    user_id: userId,
+    title,
+    description,
+    link,
+    image_url: imageUrl,
+    alt_text: altText,
+    created_at: now,
+    updated_at: now,
+  }
+
+  await db
+    .prepare(
+      `INSERT INTO pin_drafts (id, user_id, title, description, link, image_url, alt_text, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .bind(
+      pin.id,
+      pin.user_id,
+      pin.title,
+      pin.description,
+      pin.link,
+      pin.image_url,
+      pin.alt_text,
+      pin.created_at,
+      pin.updated_at,
+    )
+    .run()
+
+  const results = await publishPinToTargets(event, userId, pin, targets)
+  return {
+    ok: true,
+    pinId: pin.id,
+    results,
+  }
+}
+
+/**
+ * Publishes an existing saved pin draft to additional Pinterest account/board targets.
+ */
+export async function publishExistingPin(
+  event: H3Event,
+  userId: string,
+  pinId: string,
+  rawTargets: unknown,
+) {
+  const targets = normalizePublishTargets(rawTargets)
+  if (targets.length === 0) {
+    throw createError({ statusCode: 400, statusMessage: 'Select at least one Pinterest account and board.' })
+  }
+
+  const db = useDB(event)
+  const pin = await db
+    .prepare('SELECT * FROM pin_drafts WHERE id = ? AND user_id = ? LIMIT 1')
+    .bind(pinId, userId)
+    .first<PinDraftRow>()
+
+  if (!pin) {
+    throw createError({ statusCode: 404, statusMessage: 'Pin draft not found.' })
+  }
+
+  const results = await publishPinToTargets(event, userId, pin, targets)
+  return {
+    ok: true,
+    pinId: pin.id,
+    results,
+  }
+}
+

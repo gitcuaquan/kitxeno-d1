@@ -1,5 +1,6 @@
 <script setup lang="ts">
 // === Imports =====================================
+import type { ApiKeySummary } from '~/components/ApiKeyManager.vue'
 import type { TrackedPin } from '~/components/PinTrackerList.vue'
 
 // === Types =======================================
@@ -56,6 +57,10 @@ const { data: pinsData, refresh: refreshPins } = await useFetch<{ pins: TrackedP
   key: 'tracked-pins',
   immediate: Boolean(session.value?.authenticated),
 })
+const { data: keysData, refresh: refreshKeys } = await useFetch<{ keys: ApiKeySummary[] }>('/api/keys', {
+  key: 'api-keys',
+  immediate: Boolean(session.value?.authenticated),
+})
 
 useSeoMeta({
   title: 'Workspace — Kitxeno',
@@ -75,6 +80,7 @@ const pins = ref<PinterestPin[]>([])
 // === Computed ====================================
 const accounts = computed(() => session.value?.accounts ?? [])
 const trackedPins = computed(() => pinsData.value?.pins ?? [])
+const apiKeys = computed(() => keysData.value?.keys ?? [])
 
 const activeAccount = computed(() =>
   accounts.value.find(acc => acc.id === activeAccountId.value) ?? accounts.value[0] ?? null,
@@ -96,6 +102,7 @@ watch(
   (authed) => {
     if (authed) {
       refreshPins()
+      refreshKeys()
     }
   },
 )
@@ -327,6 +334,13 @@ async function handleDeleteAccount() {
       :pins="trackedPins"
       :accounts="accounts"
       @refresh="refreshPins"
+      @notify="handleNotify"
+      @error="handlePinError"
+    />
+
+    <ApiKeyManager
+      :keys="apiKeys"
+      @refresh="refreshKeys"
       @notify="handleNotify"
       @error="handlePinError"
     />

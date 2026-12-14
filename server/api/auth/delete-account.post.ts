@@ -10,6 +10,7 @@ export default defineEventHandler(async (event) => {
 
   const db = useDB(event)
   await db.batch([
+    db.prepare('DELETE FROM api_keys WHERE user_id = ?').bind(session.user.id),
     db.prepare('DELETE FROM pin_publications WHERE user_id = ?').bind(session.user.id),
     db.prepare('DELETE FROM pin_drafts WHERE user_id = ?').bind(session.user.id),
     db.prepare('DELETE FROM sessions WHERE user_id = ?').bind(session.user.id),
